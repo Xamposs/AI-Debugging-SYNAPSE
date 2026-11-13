@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 from collections.abc import Iterable, Sequence
@@ -13,7 +14,14 @@ from typing import Any, Self, cast
 
 from encomm_synapse.model import Edge, EdgeKind, Event, Node, NodeKind
 
+SCHEMA_VERSION = "2"
+
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS files (
     path TEXT PRIMARY KEY,
     lang TEXT NOT NULL,
@@ -46,6 +54,11 @@ CREATE TABLE IF NOT EXISTS refs (
 
 CREATE INDEX IF NOT EXISTS refs_path ON refs(path);
 CREATE INDEX IF NOT EXISTS refs_name ON refs(name);
+
+CREATE TABLE IF NOT EXISTS node_hashes (
+    id TEXT PRIMARY KEY,
+    sha256 TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS edges (
     src TEXT NOT NULL,
@@ -98,10 +111,36 @@ class Store:
         conn = sqlite3.connect(self.db)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
-        conn.executescript(SCHEMA)
+        self._prepare_schema(conn)
         conn.commit()
         self._conn = conn
         return self
+
+    @staticmethod
+    def _prepare_schema(conn: sqlite3.Connection) -> None:
+        """Create the schema, rebuilding the cache when its version differs."""
+        version: str | None = None
+        try:
+            row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+        except sqlite3.OperationalError:
+            row = None
+        if row is not None:
+            version = row["value"]
+        if version != SCHEMA_VERSION:
+            tables = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+            ).fetchall()
+            for table in tables:
+                conn.execute(f'DROP TABLE IF EXISTS "{table["name"]}"')
+            conn.executescript(SCHEMA)
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES ('schema_version', ?)",
+                (SCHEMA_VERSION,),
+            )
+            with contextlib.suppress(sqlite3.OperationalError):
+                conn.execute("DELETE FROM sqlite_sequence WHERE name = 'events'")
+        else:
+            conn.executescript(SCHEMA)
 
     def __exit__(
         self,
@@ -124,31 +163,61 @@ class Store:
         rows = self._db().execute(
             "SELECT id, kind, lang, path, name, qualname, start_line, end_line FROM nodes"
         )
-        return [
-            Node(
-                id=row["id"],
-                kind=cast(NodeKind, row["kind"]),
-                lang=row["lang"],
-                path=row["path"],
-                name=row["name"],
-                qualname=row["qualname"],
-                start_line=row["start_line"],
-                end_line=row["end_line"],
+        return [self._node_from_row(row) for row in rows]
+
+    def node(self, node_id: str) -> Node | None:
+        """Return one node by id, or None when it is not stored."""
+        row = (
+            self._db()
+            .execute(
+                "SELECT id, kind, lang, path, name, qualname, start_line, end_line"
+                " FROM nodes WHERE id = ?",
+                (node_id,),
             )
-            for row in rows
-        ]
+            .fetchone()
+        )
+        if row is None:
+            return None
+        return self._node_from_row(row)
+
+    @staticmethod
+    def _node_from_row(row: sqlite3.Row) -> Node:
+        return Node(
+            id=row["id"],
+            kind=cast(NodeKind, row["kind"]),
+            lang=row["lang"],
+            path=row["path"],
+            name=row["name"],
+            qualname=row["qualname"],
+            start_line=row["start_line"],
+            end_line=row["end_line"],
+        )
 
     def edges(self) -> list[Edge]:
         rows = self._db().execute("SELECT src, dst, kind, confidence FROM edges")
-        return [
-            Edge(
-                src=row["src"],
-                dst=row["dst"],
-                kind=cast(EdgeKind, row["kind"]),
-                confidence=row["confidence"],
-            )
-            for row in rows
-        ]
+        return [self._edge_from_row(row) for row in rows]
+
+    def edges_of(self, node_id: str) -> list[Edge]:
+        """Return every edge touching ``node_id`` in either direction."""
+        rows = self._db().execute(
+            "SELECT src, dst, kind, confidence FROM edges WHERE src = ? OR dst = ?",
+            (node_id, node_id),
+        )
+        return [self._edge_from_row(row) for row in rows]
+
+    @staticmethod
+    def _edge_from_row(row: sqlite3.Row) -> Edge:
+        return Edge(
+            src=row["src"],
+            dst=row["dst"],
+            kind=cast(EdgeKind, row["kind"]),
+            confidence=row["confidence"],
+        )
+
+    def node_hashes(self) -> dict[str, str]:
+        """Return the stored body hash of every node."""
+        rows = self._db().execute("SELECT id, sha256 FROM node_hashes")
+        return {row["id"]: row["sha256"] for row in rows}
 
     def files(self) -> list[FileRecord]:
         rows = self._db().execute(
@@ -204,6 +273,7 @@ class Store:
         nodes: Sequence[Node],
         contains: Sequence[Edge],
         refs: Sequence[RefRecord],
+        hashes: dict[str, str],
     ) -> None:
         """Replace the stored graph contribution of one file."""
         conn = self._db()
@@ -237,6 +307,10 @@ class Store:
             [(edge.src, edge.dst, edge.kind, edge.confidence) for edge in contains],
         )
         conn.executemany(
+            "INSERT OR REPLACE INTO node_hashes (id, sha256) VALUES (?, ?)",
+            list(hashes.items()),
+        )
+        conn.executemany(
             "INSERT INTO refs (path, src_id, name, edge_kind, start_byte) VALUES (?, ?, ?, ?, ?)",
             [(ref.path, ref.src_id, ref.name, ref.edge_kind, ref.start_byte) for ref in refs],
         )
@@ -268,6 +342,10 @@ class Store:
             " OR src IN (SELECT id FROM nodes WHERE path = ?)"
             " OR dst IN (SELECT id FROM nodes WHERE path = ?)",
             (path, path, path),
+        )
+        conn.execute(
+            "DELETE FROM node_hashes WHERE id IN (SELECT id FROM nodes WHERE path = ?)",
+            (path,),
         )
         conn.execute("DELETE FROM nodes WHERE path = ?", (path,))
         conn.execute("DELETE FROM refs WHERE path = ?", (path,))
@@ -308,6 +386,11 @@ class Store:
             type=row["type"],
             payload=json.loads(row["payload"]),
         )
+
+    def latest_seq(self) -> int:
+        """Return the sequence number of the newest event (0 when the log is empty)."""
+        row = self._db().execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()
+        return int(row[0])
 
     def append_event(self, type: str, payload: dict[str, Any]) -> Event:
         ts = datetime.now(UTC).isoformat()

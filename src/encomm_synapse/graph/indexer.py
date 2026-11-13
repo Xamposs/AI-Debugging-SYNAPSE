@@ -12,7 +12,7 @@ from pathlib import Path, PurePosixPath
 import tree_sitter as ts
 
 from encomm_synapse.graph import languages
-from encomm_synapse.model import Edge, EdgeKind, IndexSummary, Node, NodeKind
+from encomm_synapse.model import Edge, EdgeKind, IndexSummary, Node, NodeChange, NodeKind
 from encomm_synapse.paths import db_path
 from encomm_synapse.store import FileRecord, RefRecord, Store
 
@@ -130,11 +130,13 @@ def _innermost(definitions: list[_Definition], byte: int) -> _Definition | None:
 
 def _analyze(
     rel: str, lang: str, data: bytes, plan: languages.LanguagePlan
-) -> tuple[list[Node], list[Edge], list[RefRecord]]:
-    """Parse one file into its nodes, containment edges and raw references."""
+) -> tuple[list[Node], list[Edge], list[RefRecord], dict[str, str]]:
+    """Parse one file into its nodes, edges, raw references and body hashes."""
     tree = plan.parser.parse(data)
     root = tree.root_node
 
+    file_hash = hashlib.sha256(data).hexdigest()
+    hashes: dict[str, str] = {}
     nodes: list[Node] = [
         Node(
             id=rel,
@@ -147,6 +149,7 @@ def _analyze(
             end_line=max(1, _line_count(data)),
         )
     ]
+    hashes[rel] = file_hash
     edges: list[Edge] = []
 
     raw: dict[tuple[int, int], tuple[int, NodeKind, ts.Node, str]] = {}
@@ -206,6 +209,9 @@ def _analyze(
             id=node_id,
         )
         definitions.append(definition)
+        hashes[definition.id] = hashlib.sha256(
+            data[definition.start_byte : definition.end_byte]
+        ).hexdigest()
         nodes.append(
             Node(
                 id=definition.id,
@@ -251,7 +257,7 @@ def _analyze(
                     start_byte=name_node.start_byte,
                 )
 
-    return nodes, edges, list(refs.values())
+    return nodes, edges, list(refs.values()), hashes
 
 
 def _resolve(store: Store) -> int:
@@ -288,6 +294,64 @@ def _resolve(store: Store) -> int:
     return unresolved
 
 
+def _group_by_path(nodes: list[Node], paths: set[str]) -> dict[str, list[Node]]:
+    """Group the nodes that belong to ``paths`` by their file path."""
+    grouped: dict[str, list[Node]] = {}
+    for node in nodes:
+        if node.path in paths:
+            grouped.setdefault(node.path, []).append(node)
+    return grouped
+
+
+def _has_dirty_descendant(node: Node, qualnames: dict[str, str], dirty: set[str]) -> bool:
+    """Return True when another dirty node of the same file descends from ``node``."""
+    if node.kind == "file":
+        return any(other != node.id for other in dirty)
+    prefix = node.qualname + "."
+    return any(other != node.id and qualnames.get(other, "").startswith(prefix) for other in dirty)
+
+
+def _classify_changes(
+    paths: set[str],
+    before_nodes: list[Node],
+    before_hashes: dict[str, str],
+    after_nodes: list[Node],
+    after_hashes: dict[str, str],
+) -> list[NodeChange]:
+    """Compare the nodes of the changed files across two indexing runs."""
+    before_by_path = _group_by_path(before_nodes, paths)
+    after_by_path = _group_by_path(after_nodes, paths)
+    changes: list[NodeChange] = []
+    for path in sorted(paths):
+        before = {node.id: node for node in before_by_path.get(path, [])}
+        after = {node.id: node for node in after_by_path.get(path, [])}
+        added = set(after) - set(before)
+        removed = set(before) - set(after)
+        modified = {
+            node_id
+            for node_id in before.keys() & after.keys()
+            if before_hashes.get(node_id) != after_hashes.get(node_id)
+        }
+        dirty = added | removed | modified
+        qualnames = {node_id: node.qualname for node_id, node in before.items()}
+        qualnames.update({node_id: node.qualname for node_id, node in after.items()})
+        for node_id in sorted(added):
+            changes.append(
+                NodeChange(id=node_id, change="added", kind=after[node_id].kind, path=path)
+            )
+        for node_id in sorted(removed):
+            changes.append(
+                NodeChange(id=node_id, change="removed", kind=before[node_id].kind, path=path)
+            )
+        for node_id in sorted(modified):
+            node = after[node_id]
+            if _has_dirty_descendant(node, qualnames, dirty):
+                continue
+            changes.append(NodeChange(id=node_id, change="modified", kind=node.kind, path=path))
+    changes.sort(key=lambda change: (change.id, change.change))
+    return changes
+
+
 class Indexer:
     """Builds the static graph of ``root`` into the SQLite store in ``state_dir``."""
 
@@ -296,6 +360,12 @@ class Indexer:
         self.state_dir = state_dir
 
     def index(self) -> IndexSummary:
+        """Index ``root`` and return the summary; emits only ``graph.indexed``."""
+        summary, _changes = self.index_with_changes()
+        return summary
+
+    def index_with_changes(self) -> tuple[IndexSummary, list[NodeChange]]:
+        """Index ``root`` and return the summary plus node-level changes."""
         started = time.perf_counter()
         with Store(db_path(self.state_dir)) as store:
             existing = {record.path: record for record in store.files()}
@@ -308,6 +378,15 @@ class Indexer:
             changed: set[str] = set()
             seen: set[str] = set()
 
+            before_nodes: list[Node] | None = None
+            before_hashes: dict[str, str] | None = None
+
+            def snapshot() -> None:
+                nonlocal before_nodes, before_hashes
+                if before_nodes is None:
+                    before_nodes = store.nodes()
+                    before_hashes = store.node_hashes()
+
             for rel in candidates:
                 seen.add(rel)
                 path = self.root / rel
@@ -316,6 +395,7 @@ class Indexer:
                 except OSError:
                     skipped_files += 1
                     if rel in existing:
+                        snapshot()
                         store.remove_file(rel)
                         existing.pop(rel)
                         removed_files += 1
@@ -327,6 +407,7 @@ class Indexer:
                 if lang is None or plan is None:
                     skipped_files += 1
                     if rel in existing:
+                        snapshot()
                         store.remove_file(rel)
                         existing.pop(rel)
                         removed_files += 1
@@ -338,7 +419,8 @@ class Indexer:
                 if record is not None and record.sha256 == digest:
                     continue
 
-                nodes, contains, refs = _analyze(rel, lang, data, plan)
+                nodes, contains, refs, hashes = _analyze(rel, lang, data, plan)
+                snapshot()
                 store.replace_file(
                     FileRecord(
                         path=rel,
@@ -350,6 +432,7 @@ class Indexer:
                     nodes,
                     contains,
                     refs,
+                    hashes,
                 )
                 reparsed_files += 1
                 changed.add(rel)
@@ -357,9 +440,20 @@ class Indexer:
             for rel in sorted(existing):
                 if rel in seen:
                     continue
+                snapshot()
                 store.remove_file(rel)
                 removed_files += 1
                 changed.add(rel)
+
+            changes: list[NodeChange] = []
+            if before_nodes is not None and before_hashes is not None:
+                changes = _classify_changes(
+                    changed,
+                    before_nodes,
+                    before_hashes,
+                    store.nodes(),
+                    store.node_hashes(),
+                )
 
             unresolved_refs = _resolve(store)
             summary = IndexSummary(
@@ -378,4 +472,4 @@ class Indexer:
             payload["changed_files"] = sorted(changed)
             store.append_event("graph.indexed", payload)
 
-        return summary
+        return summary, changes

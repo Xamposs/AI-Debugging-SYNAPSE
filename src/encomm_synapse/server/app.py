@@ -1,15 +1,19 @@
-"""HTTP API and static UI for one indexed target repository."""
+"""HTTP API, WebSocket stream and static UI for one indexed target repository."""
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 import encomm_synapse
+from encomm_synapse.live import LiveIndexer
 from encomm_synapse.model import Edge, Node
 from encomm_synapse.paths import db_path
 from encomm_synapse.store import Store
@@ -17,6 +21,8 @@ from encomm_synapse.store import Store
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 SNIPPET_LINES = 60
 SIGNAL_KINDS = frozenset({"calls", "references"})
+MAX_EVENTS = 500
+WS_POLL_S = 0.25
 
 
 def _read_snippet(root: Path, node: Node) -> str:
@@ -40,9 +46,20 @@ def _edge_object(edge: Edge) -> dict[str, Any]:
     }
 
 
-def create_app(root: Path, state_dir: Path) -> FastAPI:
+def create_app(root: Path, state_dir: Path, live: LiveIndexer | None = None) -> FastAPI:
     """Build the application for ``root``, reading state from ``state_dir``."""
-    app = FastAPI(title="SYNAPSE", version=encomm_synapse.__version__)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        if live is not None:
+            live.start()
+        try:
+            yield
+        finally:
+            if live is not None:
+                live.stop()
+
+    app = FastAPI(title="SYNAPSE", version=encomm_synapse.__version__, lifespan=lifespan)
     app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
 
     @app.get("/")
@@ -81,15 +98,19 @@ def create_app(root: Path, state_dir: Path) -> FastAPI:
             "summary": latest.payload if latest is not None else None,
         }
 
+    @app.get("/api/events")
+    def events(after: int = 0) -> list[dict[str, Any]]:
+        with Store(db_path(state_dir)) as store:
+            pending = store.events_since(after)
+        return [event.model_dump() for event in pending[:MAX_EVENTS]]
+
     @app.get("/api/node/{node_id:path}")
     def node_detail(node_id: str) -> dict[str, Any]:
         with Store(db_path(state_dir)) as store:
-            nodes = store.nodes()
-            edges = store.edges()
-
-        node = next((candidate for candidate in nodes if candidate.id == node_id), None)
-        if node is None:
-            raise HTTPException(status_code=404, detail=f"unknown node: {node_id}")
+            node = store.node(node_id)
+            if node is None:
+                raise HTTPException(status_code=404, detail=f"unknown node: {node_id}")
+            edges = store.edges_of(node_id)
 
         incoming = [edge for edge in edges if edge.dst == node_id]
         outgoing = [edge for edge in edges if edge.src == node_id]
@@ -99,5 +120,47 @@ def create_app(root: Path, state_dir: Path) -> FastAPI:
             "outgoing": [_edge_object(edge) for edge in outgoing],
             "snippet": _read_snippet(root, node),
         }
+
+    @app.websocket("/ws")
+    async def stream(websocket: WebSocket, after: int | None = None) -> None:
+        await websocket.accept()
+        with Store(db_path(state_dir)) as store:
+            seq = store.latest_seq() if after is None else after
+            pending = store.events_since(seq)
+        try:
+            for event in pending:
+                await websocket.send_text(event.model_dump_json())
+                seq = event.seq
+        except (WebSocketDisconnect, RuntimeError):
+            return
+
+        disconnected = asyncio.Event()
+
+        async def pump() -> None:
+            try:
+                while True:
+                    await websocket.receive_text()
+            except (WebSocketDisconnect, RuntimeError):
+                pass
+            finally:
+                disconnected.set()
+
+        pump_task = asyncio.create_task(pump())
+        try:
+            while not disconnected.is_set():
+                with Store(db_path(state_dir)) as store:
+                    pending = store.events_since(seq)
+                for event in pending:
+                    try:
+                        await websocket.send_text(event.model_dump_json())
+                    except (WebSocketDisconnect, RuntimeError):
+                        return
+                    seq = event.seq
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(disconnected.wait(), timeout=WS_POLL_S)
+        finally:
+            pump_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await pump_task
 
     return app

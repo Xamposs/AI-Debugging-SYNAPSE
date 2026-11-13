@@ -1,0 +1,138 @@
+"""Tests for the live watcher and node-level change events."""
+
+from __future__ import annotations
+
+import shutil
+import time
+from pathlib import Path
+
+import pytest
+
+from encomm_synapse.graph.indexer import Indexer
+from encomm_synapse.live import LiveIndexer
+from encomm_synapse.model import Event, IndexSummary, NodeChange
+from encomm_synapse.paths import db_path
+from encomm_synapse.store import Store
+
+FIXTURES = Path(__file__).parent / "fixtures"
+PUT_OLD = b"self.items[key] = normalize(value)\n"
+PUT_NEW = b"self.items[key] = normalize(value) + 0\n"
+TIMEOUT_S = 15.0
+
+
+def _copy(tmp_path: Path) -> Path:
+    root = tmp_path / "repo"
+    shutil.copytree(FIXTURES / "py_small", root)
+    return root
+
+
+def _replace(path: Path, old: bytes, new: bytes) -> None:
+    data = path.read_bytes()
+    assert data.count(old) == 1
+    path.write_bytes(data.replace(old, new))
+
+
+def _events(state: Path) -> list[Event]:
+    with Store(db_path(state)) as store:
+        return store.events_since(0)
+
+
+def _wait_for_changes(state: Path) -> list[Event]:
+    deadline = time.monotonic() + TIMEOUT_S
+    while time.monotonic() < deadline:
+        events = [event for event in _events(state) if event.type == "node.changed"]
+        if events:
+            return events
+        time.sleep(0.1)
+    return []
+
+
+def test_run_once_appends_graph_indexed_then_node_changed(tmp_path: Path) -> None:
+    root = _copy(tmp_path)
+    state = tmp_path / "state"
+    Indexer(root, state).index()
+
+    _replace(root / "pkg" / "store.py", PUT_OLD, PUT_NEW)
+    changes = LiveIndexer(root, state).run_once()
+
+    assert [(change.id, change.change) for change in changes] == [
+        ("pkg/store.py::Store.put", "modified")
+    ]
+    events = _events(state)
+    assert [event.type for event in events] == [
+        "graph.indexed",
+        "graph.indexed",
+        "node.changed",
+    ]
+    assert events[-1].payload == {
+        "changes": [
+            {
+                "id": "pkg/store.py::Store.put",
+                "change": "modified",
+                "kind": "method",
+                "path": "pkg/store.py",
+            }
+        ],
+        "changed_files": ["pkg/store.py"],
+    }
+
+
+def test_watcher_detects_an_edit(tmp_path: Path) -> None:
+    root = _copy(tmp_path)
+    state = tmp_path / "state"
+    Indexer(root, state).index()
+    live = LiveIndexer(root, state, debounce_s=0.2)
+    live.start()
+    try:
+        _replace(root / "pkg" / "store.py", PUT_OLD, PUT_NEW)
+        events = _wait_for_changes(state)
+    finally:
+        live.stop()
+
+    assert events
+    assert events[-1].payload["changes"] == [
+        {
+            "id": "pkg/store.py::Store.put",
+            "change": "modified",
+            "kind": "method",
+            "path": "pkg/store.py",
+        }
+    ]
+
+
+def test_failed_pass_does_not_stop_the_watcher(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _copy(tmp_path)
+    state = tmp_path / "state"
+    Indexer(root, state).index()
+    calls = 0
+    real = Indexer.index_with_changes
+
+    def flaky(self: Indexer) -> tuple[IndexSummary, list[NodeChange]]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("boom")
+        return real(self)
+
+    monkeypatch.setattr(Indexer, "index_with_changes", flaky)
+    live = LiveIndexer(root, state, debounce_s=0.2)
+    live.start()
+    try:
+        _replace(root / "pkg" / "store.py", PUT_OLD, PUT_NEW)
+        deadline = time.monotonic() + TIMEOUT_S
+        while calls == 0 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert calls >= 1
+        _replace(
+            root / "pkg" / "store.py",
+            PUT_NEW,
+            PUT_NEW + b"\n\ndef later() -> int:\n    return 1\n",
+        )
+        events = _wait_for_changes(state)
+    finally:
+        live.stop()
+
+    assert events
+    assert events[-1].payload["changes"]

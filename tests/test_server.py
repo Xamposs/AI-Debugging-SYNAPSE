@@ -1,9 +1,10 @@
-"""Tests for the HTTP API and the static UI."""
+"""Tests for the HTTP API, the event stream and the static UI."""
 
 from __future__ import annotations
 
 import hashlib
 import shutil
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -12,7 +13,9 @@ from fastapi.testclient import TestClient
 
 import encomm_synapse
 from encomm_synapse.graph.indexer import Indexer
+from encomm_synapse.paths import db_path
 from encomm_synapse.server.app import create_app
+from encomm_synapse.store import Store
 
 FIXTURES = Path(__file__).parent / "fixtures"
 FORCE_GRAPH_SHA256 = "f59db59ba92ff5a76ed93d7a4d77a703b176260e5d9cd29f4f8eb4f6c369a629"
@@ -27,11 +30,17 @@ def _snapshot(root: Path) -> dict[str, str]:
 
 
 @pytest.fixture()
-def client(tmp_path: Path) -> Iterator[TestClient]:
+def repo(tmp_path: Path) -> tuple[Path, Path]:
     root = tmp_path / "repo"
     shutil.copytree(FIXTURES / "py_small", root)
     state = tmp_path / "state"
     Indexer(root, state).index()
+    return root, state
+
+
+@pytest.fixture()
+def client(repo: tuple[Path, Path]) -> Iterator[TestClient]:
+    root, state = repo
     with TestClient(create_app(root, state)) as test_client:
         yield test_client
 
@@ -69,6 +78,33 @@ def test_unknown_node_is_404(client: TestClient) -> None:
     assert client.get("/api/node/does/not::exist").status_code == 404
 
 
+def test_events_endpoint(client: TestClient) -> None:
+    response = client.get("/api/events", params={"after": 0})
+    assert response.status_code == 200
+    events = response.json()
+    assert [event["type"] for event in events] == ["graph.indexed"]
+    assert events[0]["seq"] >= 1
+    assert client.get("/api/events", params={"after": events[0]["seq"]}).json() == []
+
+
+def test_websocket_sends_existing_and_live_events(
+    client: TestClient, repo: tuple[Path, Path]
+) -> None:
+    _root, state = repo
+    with client.websocket_connect("/ws?after=0") as websocket:
+        first = websocket.receive_json()
+        assert first["type"] == "graph.indexed"
+
+        with Store(db_path(state)) as store:
+            store.append_event("test.ping", {"ok": True})
+
+        started = time.monotonic()
+        second = websocket.receive_json()
+        assert time.monotonic() - started < 3.0
+        assert second["type"] == "test.ping"
+        assert second["payload"] == {"ok": True}
+
+
 def test_index_html_and_static_assets(client: TestClient) -> None:
     index = client.get("/")
     assert index.status_code == 200
@@ -79,11 +115,8 @@ def test_index_html_and_static_assets(client: TestClient) -> None:
     assert hashlib.sha256(vendor.content).hexdigest() == FORCE_GRAPH_SHA256
 
 
-def test_target_repository_is_never_modified(tmp_path: Path) -> None:
-    root = tmp_path / "repo"
-    shutil.copytree(FIXTURES / "py_small", root)
-    state = tmp_path / "state"
-    Indexer(root, state).index()
+def test_target_repository_is_never_modified(repo: tuple[Path, Path]) -> None:
+    root, state = repo
     before = _snapshot(root)
 
     with TestClient(create_app(root, state)) as test_client:

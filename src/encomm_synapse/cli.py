@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import threading
 from pathlib import Path
 
 import tree_sitter_language_pack as tslp
@@ -12,6 +13,8 @@ import uvicorn
 from encomm_synapse import paths
 from encomm_synapse.graph import languages
 from encomm_synapse.graph.indexer import Indexer
+from encomm_synapse.live import LiveIndexer
+from encomm_synapse.model import NodeChange
 from encomm_synapse.server.app import create_app
 
 DEFAULT_GRAMMARS: tuple[str, ...] = (
@@ -51,6 +54,15 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="serve the existing graph without indexing first",
     )
+    serve_parser.add_argument(
+        "--no-watch",
+        action="store_true",
+        help="do not watch the repository for changes",
+    )
+
+    watch_parser = commands.add_parser("watch", help="index and stream node changes")
+    watch_parser.add_argument("path", help="repository root to observe")
+    watch_parser.add_argument("--state-dir", default=None, help="override the state directory")
 
     grammars_parser = commands.add_parser("grammars", help="manage tree-sitter grammars")
     grammars_commands = grammars_parser.add_subparsers(dest="grammars_command", required=True)
@@ -80,11 +92,34 @@ def _index(root: Path, state_dir: Path) -> int:
     return 0
 
 
-def _serve(root: Path, state_dir: Path, port: int, index_first: bool) -> int:
+def _print_changes(changes: list[NodeChange]) -> None:
+    """Print one JSON line per change, for ``synapse watch``."""
+    for change in changes:
+        print(change.model_dump_json(), flush=True)
+
+
+def _serve(root: Path, state_dir: Path, port: int, index_first: bool, watch: bool) -> int:
     if index_first:
         Indexer(root, state_dir).index()
-    app = create_app(root, state_dir)
+    live = LiveIndexer(root, state_dir, on_changes=_print_changes) if watch else None
+    app = create_app(root, state_dir, live)
     uvicorn.run(app, host="127.0.0.1", port=port)
+    return 0
+
+
+def _watch(root: Path, state_dir: Path) -> int:
+    live = LiveIndexer(root, state_dir, on_changes=_print_changes)
+    _print_changes(live.run_once())
+    live.start()
+    idle = threading.Event()
+    try:
+        while not idle.wait(0.5):
+            pass
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        live.stop()
+    return 0
     return 0
 
 
@@ -102,7 +137,19 @@ def main(argv: list[str] | None = None) -> int:
         root = _require_directory(args.path)
         if root is None:
             return 2
-        return _serve(root, _state_dir(root, args.state_dir), args.port, not args.no_index)
+        return _serve(
+            root,
+            _state_dir(root, args.state_dir),
+            args.port,
+            not args.no_index,
+            not args.no_watch,
+        )
+
+    if args.command == "watch":
+        root = _require_directory(args.path)
+        if root is None:
+            return 2
+        return _watch(root, _state_dir(root, args.state_dir))
 
     if args.command == "grammars":
         if args.grammars_command == "list":

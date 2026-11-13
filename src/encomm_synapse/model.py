@@ -25,6 +25,17 @@ class Node(BaseModel):
     end_line: int
 
 
+class NodeChange(BaseModel):
+    """A node-level change between two indexing runs."""
+
+    model_config = ConfigDict(frozen=True)
+
+    id: str
+    change: Literal["added", "removed", "modified"]
+    kind: NodeKind
+    path: str
+
+
 class Edge(BaseModel):
     """A directed relationship between two nodes."""
 
