@@ -1,4 +1,4 @@
-# S02 — live: file watcher, node-level changes, WebSocket and pulses in the UI
+# S02 — live backend: file watcher, node-level changes, events API and WebSocket
 
 You are the single implementer of exactly ONE bounded slice in the SYNAPSE repository. The
 working directory is the repository root. An independent reviewer re-verifies everything you
@@ -7,23 +7,23 @@ deliver, so report facts, not intentions.
 Read first: `AGENTS.md`, `docs/decisions/ADR-001-synapse-architecture.md` (D2, D5, D7), and the
 existing code in `src/encomm_synapse/`.
 
-**Goal of this slice:** while any agent or human edits files in the target repository, the
-browser shows within about two seconds which functions changed: they pulse, signals flow along
-their call links, and an activity feed lists what happened.
+**Goal of this slice:** while any agent or human edits files in the target repository,
+SYNAPSE detects within about two seconds which functions changed and streams those changes to
+any client over a WebSocket. The new map UI that consumes this stream is the next slice (S03);
+**do not change the web UI in this slice.**
 
-**In scope:** node-level change detection, a watcher, `node.changed` events, a WebSocket
-stream, live updates and pulses in the UI, `synapse watch`, `synapse serve` watching by default,
-and tests.
+**In scope:** node-level change detection, a watcher, `node.changed` events, the events API and
+WebSocket stream, `synapse watch`, `synapse serve` watching by default, and tests.
 
-**Out of scope, do not start:** running tests, JUnit, failures, coverage, suspiciousness, MCP,
-timeline scrubbing.
+**Out of scope, do not start:** any change under `src/encomm_synapse/web/`, running tests,
+JUnit, failures, coverage, suspiciousness, MCP, timeline.
 
 ## Rules
 
 - No git writes of any kind.
 - Do not edit: `AGENTS.md`, `pyproject.toml`, `uv.lock`, `.python-version`, `.gitignore`,
   `.gitattributes`, `docs/**`, `tests/test_acceptance_s01.py`, `tests/test_acceptance_s02.py`,
-  `tests/fixtures/**`, `src/encomm_synapse/web/vendor/**`, `handoffs/**` (except your report).
+  `tests/fixtures/**`, `src/encomm_synapse/web/**`, `handoffs/**` (except your report).
 - No new dependencies (`watchdog` is already installed). No network. Server on `127.0.0.1` only.
 - No `skip`, `xfail`, `noqa`, `type: ignore`. LF line endings.
 - `Indexer.index()` must keep emitting **only** `graph.indexed` events (the S01 acceptance test
@@ -33,7 +33,7 @@ timeline scrubbing.
 
 ## §0 Preflight (read-only)
 
-1. `git log -1 --format=%s` → `S01B: CLI, server and static graph UI; S02 inputs`.
+1. `git log -1 --format=%s` → `S02 backend-only prompt and S03 design reference`.
 2. `git status --short` → empty.
 3. `uv run pytest tests/test_acceptance_s01.py` passes; `uv run pytest tests/test_acceptance_s02.py`
    fails only with `ImportError` for `NodeChange`.
@@ -96,30 +96,7 @@ timeline scrubbing.
   - `synapse watch PATH [--state-dir DIR]`: headless; indexes once, then prints every
     `node.changed` change as one JSON line on stdout until Ctrl+C.
 
-## §4 Web UI (live)
-
-Keep everything from S01B. Add:
-
-- WebSocket client to `/ws` with automatic reconnect (back-off up to 5 s) and a small
-  connection dot in the header: green connected, red disconnected.
-- On `graph.indexed` with a non-empty `changed_files`: fetch `/api/graph` and update the graph
-  **keeping the positions** of existing nodes (copy `x`, `y`, `vx`, `vy` from the old node
-  objects by id) so the layout does not jump; new nodes appear near their file node.
-- On `node.changed`:
-  - `modified` and `added` nodes get a pulsing ring (blue `#60a5fa`) for about 8 s and keep a
-    fading blue tint for 2 minutes ("recently changed");
-  - emit directional particles (`emitParticle`) along their `calls` links, both directions,
-    so the signal visibly flows through the graph;
-  - `removed` nodes flash red once before they disappear (they are gone after the refetch).
-  Keep animating while pulses are active (force-graph stops repainting when the layout cools;
-  use `autoPauseRedraw(false)` while any pulse is active, or an equivalent).
-- Activity feed panel, bottom-left, collapsible: newest first, at most 50 entries,
-  `HH:MM:SS · modified · pkg/store.py::Store.put`; clicking an entry selects and centres the
-  node.
-- Fix from the S01B review: a search with no matches shows "no matches" in the search box area
-  and does not zoom or dim the graph; clearing the search zooms to fit (`zoomToFit(400)`).
-
-## §5 Tests
+## §4 Tests
 
 - `tests/test_acceptance_s02.py` (supplied) must pass unchanged.
 - `tests/test_store_schema.py`: a database created with a different `schema_version` is
@@ -136,7 +113,7 @@ Keep everything from S01B. Add:
   `TestClient.websocket_connect("/ws?after=0")` receives the existing `graph.indexed` event;
   an event appended to the store after connecting is received within 3 s.
 
-## §6 Gates and measurements
+## §5 Gates and measurements
 
 ```text
 uv run pytest
@@ -153,7 +130,7 @@ the second has no changes.
 uv run synapse index "C:\Users\xampos\Desktop\Encomm-Kalhas"
 ```
 
-## §7 Report
+## §6 Report
 
 Write `handoffs/S02/S02_REPORT.md` and print the same text:
 
@@ -161,6 +138,6 @@ Write `handoffs/S02/S02_REPORT.md` and print the same text:
 2. Preflight results.
 3. Files created or changed.
 4. Gate outputs: the last line of each of the four commands.
-5. Measurements (§6).
+5. Measurements (§5).
 6. Choices you made where this prompt was silent or ambiguous.
 7. Anything that did not work and why.
