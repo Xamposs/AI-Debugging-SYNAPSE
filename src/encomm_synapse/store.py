@@ -1,0 +1,303 @@
+"""SQLite persistence: graph tables and the append-only event log."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from types import TracebackType
+from typing import Any, Self, cast
+
+from encomm_synapse.model import Edge, EdgeKind, Event, Node, NodeKind
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS files (
+    path TEXT PRIMARY KEY,
+    lang TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    line_count INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS nodes (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    lang TEXT NOT NULL,
+    path TEXT NOT NULL,
+    name TEXT NOT NULL,
+    qualname TEXT NOT NULL,
+    start_line INTEGER NOT NULL,
+    end_line INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS nodes_path ON nodes(path);
+CREATE INDEX IF NOT EXISTS nodes_name ON nodes(name);
+
+CREATE TABLE IF NOT EXISTS refs (
+    path TEXT NOT NULL,
+    src_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    edge_kind TEXT NOT NULL,
+    start_byte INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS refs_path ON refs(path);
+CREATE INDEX IF NOT EXISTS refs_name ON refs(name);
+
+CREATE TABLE IF NOT EXISTS edges (
+    src TEXT NOT NULL,
+    dst TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    confidence REAL NOT NULL,
+    PRIMARY KEY (src, dst, kind)
+);
+
+CREATE TABLE IF NOT EXISTS events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    type TEXT NOT NULL,
+    payload TEXT NOT NULL
+);
+"""
+
+
+@dataclass(frozen=True)
+class FileRecord:
+    """Stored file metadata used for incremental re-indexing."""
+
+    path: str
+    lang: str
+    sha256: str
+    size: int
+    line_count: int
+
+
+@dataclass(frozen=True)
+class RefRecord:
+    """An unresolved-at-parse-time name reference from a file."""
+
+    path: str
+    src_id: str
+    name: str
+    edge_kind: EdgeKind
+    start_byte: int
+
+
+class Store:
+    """Context-managed SQLite store; the connection is closed on exit."""
+
+    def __init__(self, db: Path) -> None:
+        self.db = db
+        self._conn: sqlite3.Connection | None = None
+
+    def __enter__(self) -> Self:
+        self.db.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(self.db)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.executescript(SCHEMA)
+        conn.commit()
+        self._conn = conn
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        if self._conn is not None:
+            self._conn.close()
+            self._conn = None
+
+    def _db(self) -> sqlite3.Connection:
+        if self._conn is None:
+            raise RuntimeError("Store is not open")
+        return self._conn
+
+    # -- graph reads -----------------------------------------------------
+
+    def nodes(self) -> list[Node]:
+        rows = self._db().execute(
+            "SELECT id, kind, lang, path, name, qualname, start_line, end_line FROM nodes"
+        )
+        return [
+            Node(
+                id=row["id"],
+                kind=cast(NodeKind, row["kind"]),
+                lang=row["lang"],
+                path=row["path"],
+                name=row["name"],
+                qualname=row["qualname"],
+                start_line=row["start_line"],
+                end_line=row["end_line"],
+            )
+            for row in rows
+        ]
+
+    def edges(self) -> list[Edge]:
+        rows = self._db().execute("SELECT src, dst, kind, confidence FROM edges")
+        return [
+            Edge(
+                src=row["src"],
+                dst=row["dst"],
+                kind=cast(EdgeKind, row["kind"]),
+                confidence=row["confidence"],
+            )
+            for row in rows
+        ]
+
+    def files(self) -> list[FileRecord]:
+        rows = self._db().execute(
+            "SELECT path, lang, sha256, size, line_count FROM files ORDER BY path"
+        )
+        return [
+            FileRecord(
+                path=row["path"],
+                lang=row["lang"],
+                sha256=row["sha256"],
+                size=row["size"],
+                line_count=row["line_count"],
+            )
+            for row in rows
+        ]
+
+    def refs(self) -> list[RefRecord]:
+        rows = self._db().execute("SELECT path, src_id, name, edge_kind, start_byte FROM refs")
+        return [
+            RefRecord(
+                path=row["path"],
+                src_id=row["src_id"],
+                name=row["name"],
+                edge_kind=cast(EdgeKind, row["edge_kind"]),
+                start_byte=row["start_byte"],
+            )
+            for row in rows
+        ]
+
+    def count_files(self) -> int:
+        row = self._db().execute("SELECT COUNT(*) FROM files").fetchone()
+        return int(row[0])
+
+    def count_nodes(self) -> int:
+        row = self._db().execute("SELECT COUNT(*) FROM nodes").fetchone()
+        return int(row[0])
+
+    def count_edges(self) -> int:
+        row = self._db().execute("SELECT COUNT(*) FROM edges").fetchone()
+        return int(row[0])
+
+    def language_counts(self) -> dict[str, int]:
+        rows = self._db().execute(
+            "SELECT lang, COUNT(*) AS n FROM files GROUP BY lang ORDER BY lang"
+        )
+        return {row["lang"]: int(row["n"]) for row in rows}
+
+    # -- graph writes ----------------------------------------------------
+
+    def replace_file(
+        self,
+        record: FileRecord,
+        nodes: Sequence[Node],
+        contains: Sequence[Edge],
+        refs: Sequence[RefRecord],
+    ) -> None:
+        """Replace the stored graph contribution of one file."""
+        conn = self._db()
+        self._delete_graph(record.path)
+        conn.execute(
+            "INSERT INTO files (path, lang, sha256, size, line_count) VALUES (?, ?, ?, ?, ?)"
+            " ON CONFLICT(path) DO UPDATE SET lang = excluded.lang, sha256 = excluded.sha256,"
+            " size = excluded.size, line_count = excluded.line_count",
+            (record.path, record.lang, record.sha256, record.size, record.line_count),
+        )
+        conn.executemany(
+            "INSERT OR REPLACE INTO nodes"
+            " (id, kind, lang, path, name, qualname, start_line, end_line)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    node.id,
+                    node.kind,
+                    node.lang,
+                    node.path,
+                    node.name,
+                    node.qualname,
+                    node.start_line,
+                    node.end_line,
+                )
+                for node in nodes
+            ],
+        )
+        conn.executemany(
+            "INSERT OR IGNORE INTO edges (src, dst, kind, confidence) VALUES (?, ?, ?, ?)",
+            [(edge.src, edge.dst, edge.kind, edge.confidence) for edge in contains],
+        )
+        conn.executemany(
+            "INSERT INTO refs (path, src_id, name, edge_kind, start_byte) VALUES (?, ?, ?, ?, ?)",
+            [(ref.path, ref.src_id, ref.name, ref.edge_kind, ref.start_byte) for ref in refs],
+        )
+        conn.commit()
+
+    def remove_file(self, path: str) -> None:
+        """Remove a file and everything stored for it."""
+        conn = self._db()
+        self._delete_graph(path)
+        conn.execute("DELETE FROM files WHERE path = ?", (path,))
+        conn.commit()
+
+    def clear_call_edges(self) -> None:
+        self._db().execute("DELETE FROM edges WHERE kind IN ('calls', 'references')")
+
+    def add_edges(self, edges: Iterable[Edge]) -> None:
+        self._db().executemany(
+            "INSERT OR IGNORE INTO edges (src, dst, kind, confidence) VALUES (?, ?, ?, ?)",
+            [(edge.src, edge.dst, edge.kind, edge.confidence) for edge in edges],
+        )
+
+    def commit(self) -> None:
+        self._db().commit()
+
+    def _delete_graph(self, path: str) -> None:
+        conn = self._db()
+        conn.execute(
+            "DELETE FROM edges WHERE src = ?"
+            " OR src IN (SELECT id FROM nodes WHERE path = ?)"
+            " OR dst IN (SELECT id FROM nodes WHERE path = ?)",
+            (path, path, path),
+        )
+        conn.execute("DELETE FROM nodes WHERE path = ?", (path,))
+        conn.execute("DELETE FROM refs WHERE path = ?", (path,))
+
+    # -- event log -------------------------------------------------------
+
+    def events_since(self, after_seq: int) -> list[Event]:
+        rows = self._db().execute(
+            "SELECT seq, ts, type, payload FROM events WHERE seq > ? ORDER BY seq",
+            (after_seq,),
+        )
+        return [
+            Event(
+                seq=row["seq"],
+                ts=row["ts"],
+                type=row["type"],
+                payload=json.loads(row["payload"]),
+            )
+            for row in rows
+        ]
+
+    def append_event(self, type: str, payload: dict[str, Any]) -> Event:
+        ts = datetime.now(UTC).isoformat()
+        conn = self._db()
+        cursor = conn.execute(
+            "INSERT INTO events (ts, type, payload) VALUES (?, ?, ?)",
+            (ts, type, json.dumps(payload)),
+        )
+        seq = cursor.lastrowid
+        if seq is None:
+            raise RuntimeError("SQLite did not assign an event sequence number")
+        conn.commit()
+        return Event(seq=seq, ts=ts, type=type, payload=payload)

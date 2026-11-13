@@ -1,0 +1,381 @@
+"""Indexer: discovery, tree-sitter parsing, nodes, edges and the event log."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import subprocess
+import time
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+
+import tree_sitter as ts
+
+from encomm_synapse.graph import languages
+from encomm_synapse.model import Edge, EdgeKind, IndexSummary, Node, NodeKind
+from encomm_synapse.paths import db_path
+from encomm_synapse.store import FileRecord, RefRecord, Store
+
+SKIP_DIRS = frozenset(
+    {
+        ".git",
+        ".hg",
+        ".svn",
+        "node_modules",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".tox",
+        "dist",
+        "build",
+        "target",
+        ".idea",
+        ".vscode",
+    }
+)
+
+RESOLVABLE_KINDS: frozenset[str] = frozenset({"function", "method", "class"})
+
+
+@dataclass(frozen=True)
+class _Definition:
+    start_byte: int
+    end_byte: int
+    kind: NodeKind
+    name: str
+    start_line: int
+    end_line: int
+    parent: _Definition | None
+    qualname: str
+    id: str
+
+
+def _node_text(node: ts.Node) -> str:
+    return (node.text or b"").decode("utf-8", "replace")
+
+
+def _line_count(data: bytes) -> int:
+    return data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0)
+
+
+def _git_candidates(root: Path) -> list[str] | None:
+    """Return git-tracked and untracked-but-not-ignored paths, or None to fall back."""
+    try:
+        check = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--is-inside-work-tree"],
+            capture_output=True,
+            check=False,
+        )
+    except OSError:
+        return None
+    if check.returncode != 0 or check.stdout.strip() != b"true":
+        return None
+    try:
+        listing = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(root),
+                "ls-files",
+                "-z",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+            ],
+            capture_output=True,
+            check=False,
+        )
+    except OSError:
+        return None
+    if listing.returncode != 0:
+        return None
+    return [os.fsdecode(entry) for entry in listing.stdout.split(b"\0") if entry]
+
+
+def _walk_candidates(root: Path) -> list[str]:
+    found: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(name for name in dirnames if name not in SKIP_DIRS)
+        base = Path(dirpath)
+        for filename in sorted(filenames):
+            full = base / filename
+            if full.is_file():
+                found.append(full.relative_to(root).as_posix())
+    return found
+
+
+def _discover(root: Path) -> list[str]:
+    candidates = _git_candidates(root)
+    if candidates is None:
+        candidates = _walk_candidates(root)
+    normalized = {rel.replace("\\", "/") for rel in candidates}
+    return sorted(normalized)
+
+
+def _innermost(definitions: list[_Definition], byte: int) -> _Definition | None:
+    best: _Definition | None = None
+    for definition in definitions:
+        if not definition.start_byte <= byte < definition.end_byte:
+            continue
+        if best is None:
+            best = definition
+            continue
+        if (definition.start_byte, -definition.end_byte) > (best.start_byte, -best.end_byte):
+            best = definition
+    return best
+
+
+def _analyze(
+    rel: str, lang: str, data: bytes, plan: languages.LanguagePlan
+) -> tuple[list[Node], list[Edge], list[RefRecord]]:
+    """Parse one file into its nodes, containment edges and raw references."""
+    tree = plan.parser.parse(data)
+    root = tree.root_node
+
+    nodes: list[Node] = [
+        Node(
+            id=rel,
+            kind="file",
+            lang=lang,
+            path=rel,
+            name=PurePosixPath(rel).name,
+            qualname="",
+            start_line=1,
+            end_line=max(1, _line_count(data)),
+        )
+    ]
+    edges: list[Edge] = []
+
+    raw: dict[tuple[int, int], tuple[int, str, ts.Node, str]] = {}
+    for _pattern_index, captures in ts.QueryCursor(plan.query).matches(root):
+        name_nodes = captures.get("name", [])
+        if not name_nodes:
+            continue
+        name = _node_text(name_nodes[0])
+        if not name:
+            continue
+        for capture, captured in captures.items():
+            if not capture.startswith("definition."):
+                continue
+            kind = capture[len("definition.") :]
+            if kind not in languages.DEFINITION_KINDS:
+                continue
+            priority = languages.DEFINITION_KINDS.index(kind)
+            for node in captured:
+                key = (node.start_byte, node.end_byte)
+                existing = raw.get(key)
+                if existing is None or priority < existing[0]:
+                    raw[key] = (priority, kind, node, name)
+
+    ordered = sorted(raw.items(), key=lambda item: (item[0][0], -item[0][1]))
+    definitions: list[_Definition] = []
+    taken: dict[str, int] = {}
+    for (_start_byte, _end_byte), (_priority, raw_kind, node, name) in ordered:
+        parent: _Definition | None = None
+        for candidate in reversed(definitions):
+            identical = (
+                candidate.start_byte == node.start_byte and candidate.end_byte == node.end_byte
+            )
+            if identical:
+                continue
+            if candidate.start_byte <= node.start_byte and node.end_byte <= candidate.end_byte:
+                parent = candidate
+                break
+
+        kind = raw_kind
+        if kind == "function" and parent is not None and parent.kind == "class":
+            kind = "method"
+        qualname = f"{parent.qualname}.{name}" if parent is not None else name
+        base_id = f"{rel}::{qualname}"
+        occurrences = taken.get(base_id, 0) + 1
+        taken[base_id] = occurrences
+        node_id = base_id if occurrences == 1 else f"{base_id}#{occurrences}"
+
+        definition = _Definition(
+            start_byte=node.start_byte,
+            end_byte=node.end_byte,
+            kind=kind,
+            name=name,
+            start_line=node.start_point.row + 1,
+            end_line=node.end_point.row + 1,
+            parent=parent,
+            qualname=qualname,
+            id=node_id,
+        )
+        definitions.append(definition)
+        nodes.append(
+            Node(
+                id=definition.id,
+                kind=definition.kind,
+                lang=lang,
+                path=rel,
+                name=definition.name,
+                qualname=definition.qualname,
+                start_line=definition.start_line,
+                end_line=definition.end_line,
+            )
+        )
+        edges.append(
+            Edge(
+                src=parent.id if parent is not None else rel,
+                dst=definition.id,
+                kind="contains",
+                confidence=1.0,
+            )
+        )
+
+    refs: dict[tuple[int, str, EdgeKind], RefRecord] = {}
+    for _pattern_index, captures in ts.QueryCursor(plan.query).matches(root):
+        name_nodes = captures.get("name", [])
+        if not name_nodes:
+            continue
+        for capture, edge_kind in languages.REFERENCE_KINDS.items():
+            if capture not in captures:
+                continue
+            for name_node in name_nodes:
+                name = _node_text(name_node)
+                if not name:
+                    continue
+                ref_key = (name_node.start_byte, name, edge_kind)
+                if ref_key in refs:
+                    continue
+                source = _innermost(definitions, name_node.start_byte)
+                refs[ref_key] = RefRecord(
+                    path=rel,
+                    src_id=source.id if source is not None else rel,
+                    name=name,
+                    edge_kind=edge_kind,
+                    start_byte=name_node.start_byte,
+                )
+
+    return nodes, edges, list(refs.values())
+
+
+def _resolve(store: Store) -> int:
+    """Recompute all calls/references edges from stored refs; return unresolved count."""
+    by_file: dict[tuple[str, str], list[str]] = {}
+    by_name: dict[str, list[str]] = {}
+    for node in store.nodes():
+        if node.kind in RESOLVABLE_KINDS:
+            by_file.setdefault((node.path, node.name), []).append(node.id)
+            by_name.setdefault(node.name, []).append(node.id)
+
+    store.clear_call_edges()
+    resolved: list[Edge] = []
+    unresolved = 0
+    for ref in store.refs():
+        same_file = by_file.get((ref.path, ref.name), [])
+        if len(same_file) == 1:
+            resolved.append(
+                Edge(src=ref.src_id, dst=same_file[0], kind=ref.edge_kind, confidence=0.9)
+            )
+            continue
+        if len(same_file) >= 2:
+            unresolved += 1
+            continue
+        global_matches = by_name.get(ref.name, [])
+        if len(global_matches) == 1:
+            resolved.append(
+                Edge(src=ref.src_id, dst=global_matches[0], kind=ref.edge_kind, confidence=0.6)
+            )
+        else:
+            unresolved += 1
+    store.add_edges(resolved)
+    store.commit()
+    return unresolved
+
+
+class Indexer:
+    """Builds the static graph of ``root`` into the SQLite store in ``state_dir``."""
+
+    def __init__(self, root: Path, state_dir: Path) -> None:
+        self.root = root
+        self.state_dir = state_dir
+
+    def index(self) -> IndexSummary:
+        started = time.perf_counter()
+        with Store(db_path(self.state_dir)) as store:
+            existing = {record.path: record for record in store.files()}
+            candidates = _discover(self.root)
+            registry = languages.LanguageRegistry()
+
+            reparsed_files = 0
+            removed_files = 0
+            skipped_files = 0
+            changed: set[str] = set()
+            seen: set[str] = set()
+
+            for rel in candidates:
+                seen.add(rel)
+                path = self.root / rel
+                try:
+                    data = path.read_bytes()
+                except OSError:
+                    skipped_files += 1
+                    if rel in existing:
+                        store.remove_file(rel)
+                        existing.pop(rel)
+                        removed_files += 1
+                        changed.add(rel)
+                    continue
+
+                lang = languages.detect_language(str(path))
+                plan = registry.plan(lang, len(data)) if lang is not None else None
+                if lang is None or plan is None:
+                    skipped_files += 1
+                    if rel in existing:
+                        store.remove_file(rel)
+                        existing.pop(rel)
+                        removed_files += 1
+                        changed.add(rel)
+                    continue
+
+                digest = hashlib.sha256(data).hexdigest()
+                record = existing.get(rel)
+                if record is not None and record.sha256 == digest:
+                    continue
+
+                nodes, contains, refs = _analyze(rel, lang, data, plan)
+                store.replace_file(
+                    FileRecord(
+                        path=rel,
+                        lang=lang,
+                        sha256=digest,
+                        size=len(data),
+                        line_count=_line_count(data),
+                    ),
+                    nodes,
+                    contains,
+                    refs,
+                )
+                reparsed_files += 1
+                changed.add(rel)
+
+            for rel in sorted(existing):
+                if rel in seen:
+                    continue
+                store.remove_file(rel)
+                removed_files += 1
+                changed.add(rel)
+
+            unresolved_refs = _resolve(store)
+            summary = IndexSummary(
+                files=store.count_files(),
+                nodes=store.count_nodes(),
+                edges=store.count_edges(),
+                languages=store.language_counts(),
+                reparsed_files=reparsed_files,
+                removed_files=removed_files,
+                skipped_files=skipped_files,
+                missing_grammars=registry.missing_grammars,
+                unresolved_refs=unresolved_refs,
+                duration_ms=int((time.perf_counter() - started) * 1000),
+            )
+            payload: dict[str, object] = summary.model_dump()
+            payload["changed_files"] = sorted(changed)
+            store.append_event("graph.indexed", payload)
+
+        return summary
