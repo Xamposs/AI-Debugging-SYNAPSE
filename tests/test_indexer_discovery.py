@@ -61,6 +61,19 @@ def test_skips_unknown_language_and_oversized_file(tmp_path: Path) -> None:
     assert not [node_id for node_id in ids if node_id.startswith("big.py")]
 
 
+def test_size_limit_is_checked_before_the_language_cache(tmp_path: Path) -> None:
+    root = _copy_fixture(tmp_path)
+    (root / "zzz_big.py").write_bytes(b"def huge() -> int:\n    return 1\n" + b"x = 1\n" * 200_000)
+
+    state = tmp_path / "state"
+    summary = Indexer(root, state).index()
+
+    assert summary.skipped_files == 1
+    assert summary.files == 4
+    ids = _node_ids(state)
+    assert not [node_id for node_id in ids if node_id.startswith("zzz_big.py")]
+
+
 def test_missing_grammar_is_reported_and_never_downloaded(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

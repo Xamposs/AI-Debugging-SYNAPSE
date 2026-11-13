@@ -149,7 +149,7 @@ def _analyze(
     ]
     edges: list[Edge] = []
 
-    raw: dict[tuple[int, int], tuple[int, str, ts.Node, str]] = {}
+    raw: dict[tuple[int, int], tuple[int, NodeKind, ts.Node, str]] = {}
     for _pattern_index, captures in ts.QueryCursor(plan.query).matches(root):
         name_nodes = captures.get("name", [])
         if not name_nodes:
@@ -160,10 +160,10 @@ def _analyze(
         for capture, captured in captures.items():
             if not capture.startswith("definition."):
                 continue
-            kind = capture[len("definition.") :]
-            if kind not in languages.DEFINITION_KINDS:
+            kind = languages.DEFINITION_KINDS.get(capture[len("definition.") :])
+            if kind is None:
                 continue
-            priority = languages.DEFINITION_KINDS.index(kind)
+            priority = languages.DEFINITION_PRIORITY[kind]
             for node in captured:
                 key = (node.start_byte, node.end_byte)
                 existing = raw.get(key)

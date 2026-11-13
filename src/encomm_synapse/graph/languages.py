@@ -7,21 +7,24 @@ from dataclasses import dataclass
 import tree_sitter as ts
 import tree_sitter_language_pack as tslp
 
-from encomm_synapse.model import EdgeKind
+from encomm_synapse.model import EdgeKind, NodeKind
 
 INHERITS: dict[str, list[str]] = {"typescript": ["javascript"], "tsx": ["javascript"]}
 SUPPLEMENTARY: dict[str, str] = {}
 
 MAX_FILE_BYTES = 1_000_000
 
-DEFINITION_KINDS: tuple[str, ...] = (
-    "class",
-    "interface",
-    "module",
-    "method",
-    "function",
-    "type",
-)
+# Insertion order is the collision priority: earlier kinds win (§3.3).
+DEFINITION_KINDS: dict[str, NodeKind] = {
+    "class": "class",
+    "interface": "interface",
+    "module": "module",
+    "method": "method",
+    "function": "function",
+    "type": "type",
+}
+
+DEFINITION_PRIORITY: dict[str, int] = {kind: index for index, kind in enumerate(DEFINITION_KINDS)}
 
 REFERENCE_KINDS: dict[str, EdgeKind] = {
     "reference.call": "calls",
@@ -76,10 +79,10 @@ class LanguageRegistry:
 
     def plan(self, lang: str, size: int) -> LanguagePlan | None:
         """Return the indexing plan for ``lang``/``size``, or None if it is skipped."""
-        if lang in self._plans:
-            return self._plans[lang]
         if size > MAX_FILE_BYTES:
             return None
+        if lang in self._plans:
+            return self._plans[lang]
         text = composed_query_text(lang)
         if not text.strip():
             self._plans[lang] = None

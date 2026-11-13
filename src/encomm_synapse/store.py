@@ -289,6 +289,26 @@ class Store:
             for row in rows
         ]
 
+    def latest_event(self, type: str) -> Event | None:
+        """Return the newest event of ``type``, or None if it has never happened."""
+        row = (
+            self._db()
+            .execute(
+                "SELECT seq, ts, type, payload FROM events WHERE type = ?"
+                " ORDER BY seq DESC LIMIT 1",
+                (type,),
+            )
+            .fetchone()
+        )
+        if row is None:
+            return None
+        return Event(
+            seq=row["seq"],
+            ts=row["ts"],
+            type=row["type"],
+            payload=json.loads(row["payload"]),
+        )
+
     def append_event(self, type: str, payload: dict[str, Any]) -> Event:
         ts = datetime.now(UTC).isoformat()
         conn = self._db()

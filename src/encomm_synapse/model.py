@@ -2,19 +2,12 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict
 
-if TYPE_CHECKING:
-    # Static type checkers see the runtime kinds as plain ``str`` so that callers can
-    # aggregate them into ``dict[str, tuple[str, ...]]`` structures (databases and the
-    # acceptance test). Pydantic still validates the exact literals at runtime.
-    NodeKind = str
-    EdgeKind = str
-else:
-    NodeKind = Literal["file", "class", "function", "method", "interface", "module", "type"]
-    EdgeKind = Literal["contains", "calls", "references"]
+NodeKind = Literal["file", "class", "function", "method", "interface", "module", "type"]
+EdgeKind = Literal["contains", "calls", "references"]
 
 
 class Node(BaseModel):

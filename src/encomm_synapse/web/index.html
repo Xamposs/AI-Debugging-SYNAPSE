@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>SYNAPSE — live code graph</title>
+    <link rel="stylesheet" href="/static/styles.css" />
+  </head>
+  <body>
+    <div id="graph" aria-label="Repository graph"></div>
+
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span id="repo-name">repository</span>
+      </div>
+      <div class="counts" aria-live="polite">
+        <span><b id="count-files">0</b> files</span>
+        <span><b id="count-nodes">0</b> nodes</span>
+        <span><b id="count-edges">0</b> edges</span>
+        <span><b id="count-unresolved">0</b> unresolved</span>
+      </div>
+      <div class="controls">
+        <input
+          id="search"
+          type="search"
+          placeholder="Search id…"
+          autocomplete="off"
+          spellcheck="false"
+          aria-label="Search node ids"
+        />
+        <label class="toggle">
+          <input id="files-only" type="checkbox" />
+          Files only
+        </label>
+      </div>
+    </header>
+
+    <aside id="panel" class="panel hidden" aria-live="polite"></aside>
+    <div id="status" class="status">loading graph…</div>
+
+    <script src="/static/vendor/force-graph.min.js"></script>
+    <script src="/static/app.js"></script>
+  </body>
+</html>
