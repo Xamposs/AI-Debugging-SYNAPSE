@@ -109,7 +109,7 @@ def test_index_html_and_static_assets(client: TestClient) -> None:
     index = client.get("/")
     assert index.status_code == 200
     assert "SYNAPSE" in index.text
-    assert "/static/app.js" in index.text
+    assert "static/app.js" in index.text
     assert "force-graph.min.js" not in index.text
 
     script = client.get("/static/app.js")

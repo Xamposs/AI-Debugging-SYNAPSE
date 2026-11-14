@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import shutil
+import webbrowser
 from pathlib import Path
 
 import pytest
+import uvicorn
 
-from encomm_synapse import cli
-from encomm_synapse.paths import db_path
+from encomm_synapse import cli, paths
+from encomm_synapse.paths import db_path, target_id
 from encomm_synapse.store import Store
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -68,3 +70,59 @@ def test_watch_indexes_to_stderr_and_prints_no_changes(
     assert calls == ["start", "stop"]
     with Store(db_path(state)) as store:
         assert [event.type for event in store.events_since(0)] == ["graph.indexed"]
+
+
+def test_add_registers_a_project(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "py_small"
+    shutil.copytree(FIXTURES / "py_small", root)
+    config = tmp_path / "config"
+    monkeypatch.setattr(paths, "default_config_dir", lambda: config)
+
+    assert cli.main(["add", str(root)]) == 0
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["id"] == target_id(root)
+    assert payload["name"] == "py_small"
+    assert (config / "projects.json").is_file()
+
+
+def test_add_missing_folder_fails(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(paths, "default_config_dir", lambda: tmp_path / "config")
+
+    assert cli.main(["add", str(tmp_path / "missing")]) == 2
+    assert "not a directory" in capsys.readouterr().err
+
+
+def test_hub_builds_the_app_without_serving(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sentinel = object()
+    seen: dict[str, object] = {}
+    opened: list[str] = []
+
+    def fake_hub(config_dir: Path, **kwargs: object) -> object:
+        seen["config"] = config_dir
+        return sentinel
+
+    def fake_run(app: object, host: str, port: int) -> None:
+        seen["app"] = app
+        seen["host"] = host
+        seen["port"] = port
+
+    monkeypatch.setattr(cli, "create_hub_app", fake_hub)
+    monkeypatch.setattr(uvicorn, "run", fake_run)
+    monkeypatch.setattr(paths, "default_config_dir", lambda: tmp_path / "config")
+    monkeypatch.setattr(webbrowser, "open", lambda url: opened.append(url))
+
+    assert cli.main(["hub", "--no-browser", "--port", "9911"]) == 0
+    assert seen["config"] == tmp_path / "config"
+    assert seen["app"] is sentinel
+    assert (seen["host"], seen["port"]) == ("127.0.0.1", 9911)
+    assert opened == []
+
+    assert cli.main(["hub", "--port", "9912"]) == 0
+    assert opened == ["http://127.0.0.1:9912/"]

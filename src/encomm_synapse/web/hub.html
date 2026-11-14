@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>SYNAPSE — projects</title>
+    <link rel="stylesheet" href="static/styles.css" />
+  </head>
+  <body class="hub-page">
+    <header class="topbar">
+      <span class="brand">// SYNAPSE</span>
+      <h1><span class="accent">projects</span></h1>
+      <div class="live" aria-live="polite">
+        <span class="dot" id="hub-dot" aria-hidden="true"></span>
+        <span id="hub-count">0 projects</span>
+      </div>
+    </header>
+
+    <main class="hub-main">
+      <section class="hub-intro">
+        <h2>Projects</h2>
+        <p>Any folder on this computer · indexed locally · never modified</p>
+      </section>
+      <div class="hub-grid" id="projects"></div>
+      <p class="hub-error" id="hub-error" hidden></p>
+    </main>
+
+    <dialog id="add-dialog">
+      <div class="dialog-head">
+        <span>+ ADD PROJECT</span>
+        <button type="button" id="dialog-close" aria-label="Close">×</button>
+      </div>
+      <div class="dialog-body">
+        <div class="path-row">
+          <input
+            id="path-input"
+            type="text"
+            placeholder="Paste a folder path and press Enter"
+            spellcheck="false"
+            autocomplete="off"
+            aria-label="Project folder path"
+          />
+          <button type="button" class="btn primary" id="path-add">Add</button>
+        </div>
+        <div class="chips" id="roots"></div>
+        <div class="hub-crumbs" id="browser-crumbs"></div>
+        <div class="folder-list" id="folders"></div>
+      </div>
+      <div class="dialog-foot">
+        <span class="status" id="dialog-status">Browse or paste a path</span>
+        <div class="row">
+          <button type="button" class="btn" id="browser-up">Up</button>
+          <button type="button" class="btn primary" id="select-folder">
+            Select this folder
+          </button>
+        </div>
+      </div>
+    </dialog>
+
+    <script src="static/hub.js"></script>
+  </body>
+</html>

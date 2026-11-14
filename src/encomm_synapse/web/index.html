@@ -4,10 +4,11 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>SYNAPSE — map</title>
-    <link rel="stylesheet" href="/static/styles.css" />
+    <link rel="stylesheet" href="static/styles.css" />
   </head>
   <body>
     <header class="topbar">
+      <a class="back" id="back-projects" href="/" hidden>← Projects</a>
       <span class="brand">// SYNAPSE</span>
       <h1><span id="repo-name">repository</span> <span class="accent">map</span></h1>
       <div class="live" aria-live="polite">
@@ -35,7 +36,7 @@
         <input
           id="search"
           type="search"
-          placeholder="Search symbols, files, packages…  ( / )"
+          placeholder="Search…  /"
           autocomplete="off"
           spellcheck="false"
           aria-label="Search the current view"
@@ -58,11 +59,21 @@
           <button type="button" data-q="1">Every line</button>
         </div>
         <h4>WHAT IT IS</h4>
-        <div class="legend"><i class="bullet" style="color: #f0a64a"></i><span>package</span></div>
-        <div class="legend"><i class="bullet" style="color: #2dd4bf"></i><span>file</span></div>
-        <div class="legend"><i class="bullet" style="color: #a78bfa"></i><span>class</span></div>
-        <div class="legend"><i class="bullet" style="color: #2dd4bf"></i><span>function</span></div>
-        <div class="legend"><i class="bullet" style="color: #60a5fa"></i><span>recently changed</span></div>
+        <div class="legend">
+          <i class="swatch-dot" style="color: #f0a64a"></i><span>package</span>
+        </div>
+        <div class="legend">
+          <i class="swatch-dot" style="color: #2dd4bf"></i><span>file</span>
+        </div>
+        <div class="legend">
+          <i class="swatch-dot" style="color: #a78bfa"></i><span>class</span>
+        </div>
+        <div class="legend">
+          <i class="swatch-dot" style="color: #2dd4bf"></i><span>function</span>
+        </div>
+        <div class="legend">
+          <i class="swatch-dot" style="color: #60a5fa"></i><span>recently changed</span>
+        </div>
       </aside>
 
       <section class="feed" id="feed">
@@ -83,6 +94,6 @@
       </div>
     </main>
 
-    <script src="/static/app.js"></script>
+    <script src="static/app.js"></script>
   </body>
 </html>

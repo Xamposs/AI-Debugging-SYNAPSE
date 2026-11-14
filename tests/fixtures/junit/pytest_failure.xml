@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="1" skipped="0" tests="3" time="0.033" timestamp="2026-11-14T05:55:21.304691+02:00" hostname="vm"><testcase classname="tests.test_calc" name="test_total" time="0.000" /><testcase classname="tests.test_calc" name="test_average" time="0.000" /><testcase classname="tests.test_calc" name="test_total_rejects_negative_values" time="0.000"><failure message="ValueError: negative value: -2">def test_total_rejects_negative_values() -&gt; None:
+&gt;       assert total([1, -2, 3]) == 2
+               ^^^^^^^^^^^^^^^^^
+
+tests/test_calc.py:13: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+calc/api.py:5: in total
+    return add_all(values)
+           ^^^^^^^^^^^^^^^
+calc/core.py:8: in add_all
+    return sum(checked(v) for v in values)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+calc/core.py:8: in &lt;genexpr&gt;
+    return sum(checked(v) for v in values)
+               ^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+value = -2
+
+    def checked(value: int) -&gt; int:
+        if value &lt; 0:
+&gt;           raise ValueError(f"negative value: {value}")
+E           ValueError: negative value: -2
+
+calc/core.py:3: ValueError</failure></testcase></testsuite></testsuites>

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites>
+  <testsuite name="math" tests="4">
+    <testcase classname="src/math.test.ts" name="adds" time="0.01"/>
+    <testcase classname="src/math.test.ts" name="clamps" time="0.02"><failure message="expected 0 to be 1" type="AssertionError">AssertionError: expected 0 to be 1
+    at src/math.ts:2:10
+    at src/math.test.ts:9:5</failure></testcase>
+    <testcase classname="src/math.test.ts" name="boom" time="0"><error message="TypeError: x is undefined">TypeError: x is undefined
+    at Counter.add (src/math.ts:9:20)</error></testcase>
+    <testcase classname="src/math.test.ts" name="later" time="0"><skipped/></testcase>
+  </testsuite>
+</testsuites>

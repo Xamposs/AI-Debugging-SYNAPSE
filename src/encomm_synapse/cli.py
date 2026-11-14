@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import sys
 import threading
+import webbrowser
 from pathlib import Path
 
 import tree_sitter_language_pack as tslp
@@ -15,7 +16,9 @@ from encomm_synapse.graph import languages
 from encomm_synapse.graph.indexer import Indexer
 from encomm_synapse.live import LiveIndexer
 from encomm_synapse.model import NodeChange
+from encomm_synapse.projects import ProjectRegistry
 from encomm_synapse.server.app import create_app
+from encomm_synapse.server.hub import create_hub_app
 
 DEFAULT_GRAMMARS: tuple[str, ...] = (
     "python",
@@ -39,7 +42,18 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="synapse",
         description="Live code graph with change, test and failure signals.",
     )
-    commands = parser.add_subparsers(dest="command", required=True)
+    commands = parser.add_subparsers(dest="command")
+
+    hub_parser = commands.add_parser("hub", help="open the projects hub")
+    hub_parser.add_argument("--port", type=int, default=8765, help="port on 127.0.0.1")
+    hub_parser.add_argument(
+        "--no-browser",
+        action="store_true",
+        help="do not open a browser window",
+    )
+
+    add_parser = commands.add_parser("add", help="register a project without serving")
+    add_parser.add_argument("path", help="repository root to register")
 
     index_parser = commands.add_parser("index", help="index a repository into its state dir")
     index_parser.add_argument("path", help="repository root to observe")
@@ -123,9 +137,37 @@ def _watch(root: Path, state_dir: Path) -> int:
     return 0
 
 
+def _hub(port: int, open_browser: bool) -> int:
+    app = create_hub_app(paths.default_config_dir())
+    if open_browser:
+        webbrowser.open(f"http://127.0.0.1:{port}/")
+    uvicorn.run(app, host="127.0.0.1", port=port)
+    return 0
+
+
+def _add(path: Path) -> int:
+    registry = ProjectRegistry(paths.default_config_dir())
+    try:
+        project = registry.add(path)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    print(project.model_dump_json())
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
+
+    if args.command is None:
+        return _hub(8765, True)
+
+    if args.command == "hub":
+        return _hub(args.port, not args.no_browser)
+
+    if args.command == "add":
+        return _add(Path(args.path))
 
     if args.command == "index":
         root = _require_directory(args.path)

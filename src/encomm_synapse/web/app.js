@@ -161,6 +161,7 @@ function resize() {
   canvas.style.height = `${height}px`;
   state.geometry = null;
   state.dirty = true;
+  if (state.view) fitCamera();
 }
 
 function geometry() {
@@ -213,6 +214,23 @@ function topQuartile(nodes) {
   return sizes[index];
 }
 
+function fitCamera() {
+  if (!state.view) return;
+  const geo = geometry();
+  const pad = 24;
+  const boxWidth = Math.max(1, geo.right - geo.left);
+  const boxHeight = Math.max(1, geo.bottom - geo.top);
+  const zoom = clamp(
+    Math.min((width - 2 * pad) / boxWidth, (height - 2 * pad) / boxHeight),
+    ZOOM_MIN,
+    1,
+  );
+  state.zoom = zoom;
+  state.pan.x = width / 2 - (zoom * (geo.left + geo.right)) / 2;
+  state.pan.y = height / 2 - (zoom * (geo.top + geo.bottom)) / 2;
+  state.dirty = true;
+}
+
 // ---------------------------------------------------------------------------
 // drawing
 // ---------------------------------------------------------------------------
@@ -223,10 +241,10 @@ function draw(now) {
   const view = state.view;
   if (!view) return;
   const geo = geometry();
-  drawBands(view, geo);
   ctx.save();
   ctx.translate(state.pan.x, state.pan.y);
   ctx.scale(state.zoom, state.zoom);
+  drawBands(view, geo);
   drawLinks(view, geo, now);
   drawNodes(view, geo, now);
   drawLabels(view, geo);
@@ -237,18 +255,22 @@ function drawBands(view, geo) {
   const unconnected = view.unconnected_layer;
   const unconnectedCount =
     unconnected === null ? 0 : view.nodes.filter((node) => node.layer === unconnected).length;
+  const scale = 1 / state.zoom;
+  const left = -state.pan.x / state.zoom;
+  const right = (width - state.pan.x) / state.zoom;
   ctx.textAlign = "left";
   ctx.textBaseline = "top";
-  ctx.font = "600 10px ui-monospace, Consolas, monospace";
+  ctx.font = `600 ${10 * scale}px ui-monospace, Consolas, monospace`;
   for (let band = 0; band < geo.bands; band += 1) {
+    const top = geo.top + band * geo.bandHeight;
     ctx.fillStyle = band % 2 ? "rgba(255,255,255,.012)" : "rgba(255,255,255,.028)";
-    ctx.fillRect(0, geo.top + band * geo.bandHeight, width, geo.bandHeight);
+    ctx.fillRect(left, top, right - left, geo.bandHeight);
     ctx.fillStyle = "#5d6573";
     const label =
       unconnected !== null && band === unconnected
         ? `${unconnectedCount}  UNCONNECTED`
         : `${band + 1}  LAYER`;
-    ctx.fillText(label, Math.max(8, geo.left - 86), geo.top + band * geo.bandHeight + 8);
+    ctx.fillText(label, geo.left + 8, top + 8 * scale);
   }
 }
 
@@ -481,7 +503,7 @@ function centerNode(id) {
 
 async function loadGraph() {
   try {
-    const response = await fetch("/api/graph");
+    const response = await fetch("api/graph");
     if (!response.ok) return;
     const data = await response.json();
     state.root = data.root || "repository";
@@ -497,15 +519,10 @@ async function loadView(keepCamera) {
   const token = ++state.viewToken;
   const params = new URLSearchParams({ level: state.level, scope: state.scope });
   try {
-    const response = await fetch(`/api/view?${params.toString()}`);
+    const response = await fetch(`api/view?${params.toString()}`);
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const view = await response.json();
     if (token !== state.viewToken) return;
-    if (!keepCamera) {
-      state.pan.x = 0;
-      state.pan.y = 0;
-      state.zoom = 1;
-    }
     state.view = view;
     state.viewSeq = view.seq || 0;
     state.boards = Array.isArray(view.boards) ? view.boards : [];
@@ -521,6 +538,7 @@ async function loadView(keepCamera) {
     state.selected = null;
     state.searchMatches = new Set();
     state.geometry = null;
+    if (!keepCamera) fitCamera();
     state.dirty = true;
     renderBoards();
     renderCrumbs();
@@ -540,7 +558,7 @@ async function loadView(keepCamera) {
 async function loadFeed() {
   const after = Math.max(0, state.viewSeq - MAX_EVENTS);
   try {
-    const response = await fetch(`/api/events?after=${after}`);
+    const response = await fetch(`api/events?after=${after}`);
     if (!response.ok) return;
     const events = await response.json();
     for (const event of events) {
@@ -805,7 +823,7 @@ async function openDetail(id) {
   card.classList.add("hidden");
   state.dirty = true;
   try {
-    const response = await fetch(`/api/node/${encodeURIComponent(id)}`);
+    const response = await fetch(`api/node/${encodeURIComponent(id)}`);
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     renderDetail(await response.json());
   } catch (error) {
@@ -901,9 +919,10 @@ function handleEvent(event) {
 
 function connect() {
   const scheme = location.protocol === "https:" ? "wss:" : "ws:";
+  const base = location.pathname.replace(/[^/]*$/, "");
   let socket;
   try {
-    socket = new WebSocket(`${scheme}//${location.host}/ws`);
+    socket = new WebSocket(`${scheme}//${location.host}${base}ws`);
   } catch (error) {
     console.error("websocket failed", error);
     scheduleReconnect();
@@ -1081,10 +1100,7 @@ document.getElementById("zoom-out").addEventListener("click", () => {
 });
 
 document.getElementById("zoom-fit").addEventListener("click", () => {
-  state.pan.x = 0;
-  state.pan.y = 0;
-  state.zoom = 1;
-  state.dirty = true;
+  fitCamera();
 });
 
 window.addEventListener("resize", resize);
@@ -1107,6 +1123,9 @@ function frame() {
 
 async function init() {
   resize();
+  if (location.pathname.startsWith("/p/")) {
+    document.getElementById("back-projects").hidden = false;
+  }
   renderBoards();
   renderCrumbs();
   updateStats();

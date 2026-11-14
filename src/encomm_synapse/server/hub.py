@@ -1,0 +1,351 @@
+"""SYNAPSE hub: project registry, folder browser and one mounted map per project."""
+
+from __future__ import annotations
+
+import os
+import stat
+import sys
+import threading
+import traceback
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+import encomm_synapse
+from encomm_synapse.graph.indexer import Indexer
+from encomm_synapse.live import LiveIndexer
+from encomm_synapse.paths import db_path
+from encomm_synapse.projects import Project, ProjectRegistry
+from encomm_synapse.server.app import WEB_DIR, create_app
+from encomm_synapse.store import Store
+
+DEFAULT_HOSTS = ["127.0.0.1", "localhost"]
+UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+CHANGED_WINDOW = timedelta(hours=1)
+CHANGED_LOOKBACK = 5000
+
+
+class AddProjectBody(BaseModel):
+    """Body of ``POST /api/projects``."""
+
+    path: str
+
+
+@dataclass
+class _Runtime:
+    """Mutable per-project state owned by the hub."""
+
+    project: Project
+    state_dir: Path
+    status: str = "idle"
+    error: str | None = None
+    live: LiveIndexer | None = None
+    stopped: bool = False
+
+
+def _changed_last_hour(store: Store, now: datetime | None = None) -> int:
+    """Count distinct nodes named by ``node.changed`` events in the last hour."""
+    cutoff = (now or datetime.now(UTC)) - CHANGED_WINDOW
+    start = max(0, store.latest_seq() - CHANGED_LOOKBACK)
+    changed: set[str] = set()
+    for event in store.events_since(start):
+        if event.type != "node.changed":
+            continue
+        try:
+            stamp = datetime.fromisoformat(event.ts)
+        except ValueError:
+            continue
+        if stamp < cutoff:
+            continue
+        for change in event.payload.get("changes", []):
+            node_id = change.get("id")
+            if isinstance(node_id, str):
+                changed.add(node_id)
+    return len(changed)
+
+
+def _is_directory(path: Path) -> bool:
+    """Return True only for directories; permission errors count as not a directory."""
+    try:
+        return stat.S_ISDIR(path.stat().st_mode)
+    except OSError:
+        return False
+
+
+def create_hub_app(
+    config_dir: Path,
+    *,
+    watch: bool = True,
+    allowed_hosts: list[str] | None = None,
+) -> FastAPI:
+    """Build the projects hub; ``config_dir`` holds ``projects.json`` and the states."""
+    hosts = list(allowed_hosts) if allowed_hosts is not None else list(DEFAULT_HOSTS)
+    registry = ProjectRegistry(config_dir)
+    runtimes: dict[str, _Runtime] = {}
+    mounted: set[str] = set()
+    threads: list[threading.Thread] = []
+    lock = threading.Lock()
+
+    def _mount(project: Project) -> None:
+        if project.id in mounted:
+            return
+        project_app = create_app(Path(project.path), config_dir / project.id)
+        app.mount(f"/p/{project.id}", project_app)
+        mounted.add(project.id)
+
+    def _runtime_for(project: Project) -> _Runtime:
+        runtime = runtimes.get(project.id)
+        if runtime is None:
+            runtime = _Runtime(project, config_dir / project.id)
+            runtimes[project.id] = runtime
+        return runtime
+
+    def _start_watcher(runtime: _Runtime) -> None:
+        with lock:
+            if runtime.stopped or runtime.live is not None or not watch:
+                return
+            if not _is_directory(Path(runtime.project.path)):
+                return
+            live = LiveIndexer(Path(runtime.project.path), runtime.state_dir)
+            runtime.live = live
+            live.start()
+
+    def _index(project_id: str) -> None:
+        with lock:
+            runtime = runtimes.get(project_id)
+            if runtime is None:
+                return
+            runtime.status = "indexing"
+            runtime.error = None
+        try:
+            Indexer(Path(runtime.project.path), runtime.state_dir).index()
+        except Exception as exc:
+            traceback.print_exc(file=sys.stderr)
+            with lock:
+                if not runtime.stopped:
+                    runtime.status = "error"
+                    runtime.error = str(exc)
+            return
+        with lock:
+            if runtime.stopped:
+                return
+            runtime.status = "ready"
+        _start_watcher(runtime)
+
+    def _launch(project: Project) -> None:
+        thread = threading.Thread(
+            target=_index,
+            args=(project.id,),
+            name=f"synapse-index-{project.id[:8]}",
+            daemon=True,
+        )
+        with lock:
+            threads.append(thread)
+        thread.start()
+
+    def _startup() -> None:
+        for project in registry.list():
+            runtime = _runtime_for(project)
+            runtime.stopped = False
+            if not _is_directory(Path(project.path)):
+                continue
+            _mount(project)
+            _launch(project)
+
+    def _shutdown() -> None:
+        with lock:
+            pending = list(runtimes.values())
+            running = list(threads)
+            threads.clear()
+        for runtime in pending:
+            runtime.stopped = True
+            live, runtime.live = runtime.live, None
+            if live is not None:
+                live.stop()
+        for thread in running:
+            thread.join(timeout=5)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        _startup()
+        try:
+            yield
+        finally:
+            _shutdown()
+
+    app = FastAPI(
+        title="SYNAPSE projects",
+        version=encomm_synapse.__version__,
+        lifespan=lifespan,
+    )
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=hosts)
+    app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
+
+    @app.middleware("http")
+    async def reject_foreign_origin(
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
+        if request.method in UNSAFE_METHODS:
+            origin = request.headers.get("origin")
+            if origin is not None and urlsplit(origin).hostname not in hosts:
+                return JSONResponse({"detail": "origin not allowed"}, status_code=403)
+        return await call_next(request)
+
+    @app.get("/")
+    def hub_page() -> FileResponse:
+        return FileResponse(WEB_DIR / "hub.html")
+
+    @app.get("/api/projects")
+    def list_projects() -> list[dict[str, Any]]:
+        entries: list[dict[str, Any]] = []
+        for project in registry.list():
+            runtime = runtimes.get(project.id)
+            state_dir = config_dir / project.id
+            files = 0
+            symbols = 0
+            indexed_at: str | None = None
+            changed = 0
+            if db_path(state_dir).is_file():
+                with Store(db_path(state_dir)) as store:
+                    files = store.count_files()
+                    symbols = max(0, store.count_nodes() - files)
+                    latest = store.latest_event("graph.indexed")
+                    indexed_at = latest.ts if latest is not None else None
+                    changed = _changed_last_hour(store)
+            entries.append(
+                {
+                    "id": project.id,
+                    "name": project.name,
+                    "path": project.path,
+                    "exists": _is_directory(Path(project.path)),
+                    "files": files,
+                    "symbols": symbols,
+                    "status": runtime.status if runtime is not None else "idle",
+                    "error": runtime.error if runtime is not None else None,
+                    "indexed_at": indexed_at,
+                    "changed_last_hour": changed,
+                    "watching": runtime is not None and runtime.live is not None,
+                }
+            )
+        return entries
+
+    @app.post("/api/projects")
+    def add_project(body: AddProjectBody) -> JSONResponse:
+        try:
+            project = registry.add(Path(body.path))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        _mount(project)
+        with lock:
+            runtime = _runtime_for(project)
+            ready = runtime.status == "ready"
+            indexing = runtime.status == "indexing"
+        if ready:
+            return JSONResponse({"id": project.id, "status": "ready"}, status_code=200)
+        if not indexing:
+            _launch(project)
+        return JSONResponse({"id": project.id, "status": "indexing"}, status_code=202)
+
+    @app.get("/api/projects/{project_id}/status")
+    def project_status(project_id: str) -> dict[str, Any]:
+        if registry.get(project_id) is None:
+            raise HTTPException(status_code=404, detail=f"unknown project: {project_id}")
+        runtime = runtimes.get(project_id)
+        return {
+            "status": runtime.status if runtime is not None else "idle",
+            "error": runtime.error if runtime is not None else None,
+        }
+
+    @app.delete("/api/projects/{project_id}")
+    def remove_project(project_id: str) -> dict[str, Any]:
+        if not registry.remove(project_id):
+            raise HTTPException(status_code=404, detail=f"unknown project: {project_id}")
+        with lock:
+            runtime = runtimes.pop(project_id, None)
+            if runtime is not None:
+                runtime.stopped = True
+        if runtime is not None:
+            live, runtime.live = runtime.live, None
+            if live is not None:
+                live.stop()
+        return {"id": project_id, "removed": True}
+
+    @app.get("/api/fs/roots")
+    def fs_roots() -> list[dict[str, str]]:
+        roots: list[dict[str, str]] = []
+        seen: set[str] = set()
+
+        def push(path: Path, label: str) -> None:
+            resolved = path.expanduser().resolve()
+            if not _is_directory(resolved):
+                return
+            key = os.path.normcase(str(resolved))
+            if key in seen:
+                return
+            seen.add(key)
+            roots.append({"path": str(resolved), "label": label})
+
+        if sys.platform == "win32":
+            for drive in os.listdrives():
+                push(Path(drive), drive.rstrip("\\/") or drive)
+        else:
+            push(Path("/"), "/")
+        home = Path.home()
+        push(home, "Home")
+        push(home / "Desktop", "Desktop")
+        return roots
+
+    @app.get("/api/fs/list")
+    def fs_list(path: str) -> dict[str, Any]:
+        directory = Path(path).expanduser()
+        try:
+            info = directory.stat()
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=f"permission denied: {path}") from exc
+        except OSError as exc:
+            raise HTTPException(status_code=400, detail=f"not a directory: {path}") from exc
+        if not stat.S_ISDIR(info.st_mode):
+            raise HTTPException(status_code=400, detail=f"not a directory: {path}")
+        try:
+            entries = sorted(directory.iterdir(), key=lambda item: item.name.casefold())
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=f"permission denied: {path}") from exc
+        except OSError as exc:
+            raise HTTPException(status_code=400, detail=f"cannot list {path}: {exc}") from exc
+
+        dirs: list[dict[str, Any]] = []
+        for entry in entries:
+            if entry.name.startswith("."):
+                continue
+            try:
+                if not entry.is_dir():
+                    continue
+            except OSError:
+                continue
+            dirs.append(
+                {
+                    "name": entry.name,
+                    "path": str(entry),
+                    "is_git": (entry / ".git").exists(),
+                }
+            )
+        resolved = directory.resolve()
+        parent = resolved.parent
+        return {
+            "path": str(resolved),
+            "parent": str(parent) if parent != resolved else None,
+            "dirs": dirs,
+        }
+
+    return app
