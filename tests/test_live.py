@@ -136,3 +136,13 @@ def test_failed_pass_does_not_stop_the_watcher(
 
     assert events
     assert events[-1].payload["changes"]
+
+
+def test_cold_start_reports_changes_without_appending_node_changed(tmp_path: Path) -> None:
+    root = _copy(tmp_path)
+    state = tmp_path / "state"
+
+    changes = LiveIndexer(root, state).run_once()
+
+    assert changes
+    assert [event.type for event in _events(state)] == ["graph.indexed"]

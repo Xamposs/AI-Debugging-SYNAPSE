@@ -50,7 +50,7 @@ class LiveIndexer:
         debounce_s: float = 0.4,
         on_changes: Callable[[list[NodeChange]], None] | None = None,
     ) -> None:
-        self.root = root
+        self.root = root.resolve()
         self.state_dir = state_dir
         self.debounce_s = debounce_s
         self.on_changes = on_changes
@@ -105,9 +105,10 @@ class LiveIndexer:
     def _pass(self) -> list[NodeChange]:
         with self._pass_lock:
             try:
+                cold = not self._has_nodes()
                 _summary, changes = Indexer(self.root, self.state_dir).index_with_changes()
-                if not changes:
-                    return []
+                if not changes or cold:
+                    return changes
                 self._append_changes(changes)
                 if self.on_changes is not None:
                     self.on_changes(changes)
@@ -115,6 +116,10 @@ class LiveIndexer:
                 traceback.print_exc(file=sys.stderr)
                 return []
         return changes
+
+    def _has_nodes(self) -> bool:
+        with Store(db_path(self.state_dir)) as store:
+            return store.count_nodes() > 0
 
     def _append_changes(self, changes: list[NodeChange]) -> None:
         with Store(db_path(self.state_dir)) as store:

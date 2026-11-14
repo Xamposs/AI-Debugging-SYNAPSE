@@ -3,43 +3,86 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>SYNAPSE — live code graph</title>
+    <title>SYNAPSE — map</title>
     <link rel="stylesheet" href="/static/styles.css" />
   </head>
   <body>
-    <div id="graph" aria-label="Repository graph"></div>
-
     <header class="topbar">
-      <div class="brand">
-        <span class="brand-mark" aria-hidden="true"></span>
-        <span id="repo-name">repository</span>
-      </div>
-      <div class="counts" aria-live="polite">
-        <span><b id="count-files">0</b> files</span>
-        <span><b id="count-nodes">0</b> nodes</span>
-        <span><b id="count-edges">0</b> edges</span>
-        <span><b id="count-unresolved">0</b> unresolved</span>
-      </div>
-      <div class="controls">
-        <input
-          id="search"
-          type="search"
-          placeholder="Search id…"
-          autocomplete="off"
-          spellcheck="false"
-          aria-label="Search node ids"
-        />
-        <label class="toggle">
-          <input id="files-only" type="checkbox" />
-          Files only
-        </label>
+      <span class="brand">// SYNAPSE</span>
+      <h1><span id="repo-name">repository</span> <span class="accent">map</span></h1>
+      <div class="live" aria-live="polite">
+        <span class="dot offline" id="live-dot" aria-hidden="true"></span>
+        <span id="live-text">live · watching 0 files</span>
       </div>
     </header>
 
-    <aside id="panel" class="panel hidden" aria-live="polite"></aside>
-    <div id="status" class="status">loading graph…</div>
+    <nav class="boards" id="boards" aria-label="Repository boards"></nav>
 
-    <script src="/static/vendor/force-graph.min.js"></script>
+    <div class="crumbs" id="crumbs" aria-label="View level"></div>
+
+    <div class="stats">
+      <span><b id="stat-files">0</b>files</span>
+      <span><b id="stat-symbols">0</b>symbols</span>
+      <span><b id="stat-edges">0</b>edges</span>
+      <span><b id="stat-changed">0</b>changed · 10 min</span>
+      <span><b id="stat-unresolved">0</b>unresolved refs</span>
+    </div>
+
+    <main id="map">
+      <canvas id="canvas" aria-label="Repository map"></canvas>
+
+      <aside class="panel left">
+        <input
+          id="search"
+          type="search"
+          placeholder="Search symbols, files, packages…  ( / )"
+          autocomplete="off"
+          spellcheck="false"
+          aria-label="Search the current view"
+        />
+        <h4>WHAT THE LINES MEAN</h4>
+        <div class="legend">
+          <i class="swatch solid gold"></i><span>calls</span><em id="legend-calls">0</em>
+        </div>
+        <div class="legend">
+          <i class="swatch dashed gold"></i><span>references</span><em id="legend-references">0</em>
+        </div>
+        <div class="legend">
+          <i class="swatch solid blue"></i><span>signal: changed just now</span
+          ><em id="legend-signal">0</em>
+        </div>
+        <h4>HOW MUCH IS DRAWN</h4>
+        <div class="seg" id="drawn">
+          <button type="button" data-q="0.15" class="on">The largest</button>
+          <button type="button" data-q="0.5">More</button>
+          <button type="button" data-q="1">Every line</button>
+        </div>
+        <h4>WHAT IT IS</h4>
+        <div class="legend"><i class="bullet" style="color: #f0a64a"></i><span>package</span></div>
+        <div class="legend"><i class="bullet" style="color: #2dd4bf"></i><span>file</span></div>
+        <div class="legend"><i class="bullet" style="color: #a78bfa"></i><span>class</span></div>
+        <div class="legend"><i class="bullet" style="color: #2dd4bf"></i><span>function</span></div>
+        <div class="legend"><i class="bullet" style="color: #60a5fa"></i><span>recently changed</span></div>
+      </aside>
+
+      <section class="feed" id="feed">
+        <button type="button" class="feed-head" id="feed-toggle" aria-expanded="true">
+          LIVE FEED <span id="feed-count">0</span>
+        </button>
+        <div class="feed-body" id="feed-body"></div>
+      </section>
+
+      <aside class="panel detail hidden" id="detail" aria-live="polite"></aside>
+
+      <div class="card hidden" id="card"></div>
+
+      <div class="controls">
+        <button type="button" id="zoom-in" aria-label="Zoom in">+</button>
+        <button type="button" id="zoom-out" aria-label="Zoom out">−</button>
+        <button type="button" id="zoom-fit">fit</button>
+      </div>
+    </main>
+
     <script src="/static/app.js"></script>
   </body>
 </html>

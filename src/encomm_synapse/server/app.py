@@ -17,6 +17,7 @@ from encomm_synapse.live import LiveIndexer
 from encomm_synapse.model import Edge, Node
 from encomm_synapse.paths import db_path
 from encomm_synapse.store import Store
+from encomm_synapse.view.aggregate import ViewLevel, build_view
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 SNIPPET_LINES = 60
@@ -103,6 +104,10 @@ def create_app(root: Path, state_dir: Path, live: LiveIndexer | None = None) -> 
         with Store(db_path(state_dir)) as store:
             pending = store.events_since(after)
         return [event.model_dump() for event in pending[:MAX_EVENTS]]
+
+    @app.get("/api/view")
+    def view(level: ViewLevel = "packages", scope: str = "") -> dict[str, Any]:
+        return build_view(state_dir, level, scope)
 
     @app.get("/api/node/{node_id:path}")
     def node_detail(node_id: str) -> dict[str, Any]:

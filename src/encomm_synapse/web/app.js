@@ -1,221 +1,92 @@
 "use strict";
 
+// ---------------------------------------------------------------------------
+// constants
+// ---------------------------------------------------------------------------
+
 const KIND_COLORS = {
-  file: "#8a8f98",
+  package: "#f0a64a",
+  file: "#2dd4bf",
   class: "#a78bfa",
   function: "#2dd4bf",
   method: "#2dd4bf",
-  interface: "#fbbf24",
-  type: "#fbbf24",
-  module: "#fbbf24",
 };
-const FALLBACK_COLOR = "#94a3b8";
-const DIM_NODE_COLOR = "rgba(148, 163, 184, 0.12)";
-const DIM_LINK_COLOR = "rgba(148, 163, 184, 0.04)";
-const CONTAINS_LINK_COLOR = "rgba(148, 163, 184, 0.18)";
-const SIGNAL_LINK_COLOR = "rgba(148, 163, 184, 0.45)";
-const LABEL_ZOOM = 2.5;
+const OTHER_COLOR = "#fbbf24";
+const CHANGED_COLOR = "#60a5fa";
+const GOLD = "232, 194, 122";
+const BLUE = "96, 165, 250";
+const LEFT_MARGIN = 340;
+const RIGHT_MARGIN = 360;
+const PULSE_MS = 8000;
+const TINT_MS = 10 * 60 * 1000;
+const LABEL_ZOOM = 1.6;
+const MAX_FEED = 50;
+const MAX_EVENTS = 500;
+const ZOOM_MIN = 0.3;
+const ZOOM_MAX = 6;
 
-const view = {
-  rawNodes: [],
-  rawLinks: [],
-  rawById: new Map(),
-  displayed: [],
-  displayedById: new Map(),
-  neighbours: new Map(),
-  highlight: null,
+const state = {
+  root: "repository",
+  summary: null,
+  view: null,
+  index: new Map(),
+  level: "packages",
+  scope: "",
+  scopeIsFile: false,
+  viewSeq: 0,
+  viewToken: 0,
+  boards: [],
+  drawn: 0.15,
+  hover: null,
+  selected: null,
   searchMatches: new Set(),
-  hoverId: null,
-  selectedId: null,
-  filesOnly: false,
+  pulse: new Map(),
+  tint: new Map(),
+  changedAt: new Map(),
+  changeTimes: [],
+  feed: [],
+  feedKeys: new Set(),
+  pendingSelect: null,
+  pan: { x: 0, y: 0 },
+  zoom: 1,
+  pointer: null,
+  dirty: true,
+  lastTintDraw: 0,
+  geometry: null,
+  ws: null,
+  retry: 0,
 };
 
-const container = document.getElementById("graph");
+// ---------------------------------------------------------------------------
+// DOM
+// ---------------------------------------------------------------------------
+
+const canvas = document.getElementById("canvas");
+const ctx = canvas.getContext("2d");
 const searchInput = document.getElementById("search");
-const filesOnlyInput = document.getElementById("files-only");
-const panel = document.getElementById("panel");
-const statusLine = document.getElementById("status");
+const card = document.getElementById("card");
+const detail = document.getElementById("detail");
+const feedBody = document.getElementById("feed-body");
 
-const graph = new ForceGraph(container)
-  .nodeId("id")
-  .nodeVal((node) => 1 + Math.log2(1 + (node.degree || 0)))
-  .nodeColor(nodeColor)
-  .nodeLabel(nodeLabel)
-  .linkColor(linkColor)
-  .linkWidth((link) => (link.kind === "contains" ? 0.4 : 1.1))
-  .onNodeClick((node) => selectNode(node.id))
-  .onNodeHover((node) => setHover(node ? node.id : null))
-  .nodeCanvasObjectMode(() => "after")
-  .nodeCanvasObject(drawLabel)
-  .cooldownTicks(300)
-  .width(window.innerWidth)
-  .height(window.innerHeight);
+let width = 1;
+let height = 1;
+let dpr = 1;
 
-graph.graphData({ nodes: [], links: [] });
+// ---------------------------------------------------------------------------
+// helpers
+// ---------------------------------------------------------------------------
 
-function endpointId(endpoint) {
-  if (typeof endpoint === "string") return endpoint;
-  if (endpoint && typeof endpoint.id === "string") return endpoint.id;
-  return "";
+function clamp(value, low, high) {
+  return Math.min(high, Math.max(low, value));
 }
 
-function neighbourHood(id) {
-  const set = new Set([id]);
-  const neighbours = view.neighbours.get(id);
-  if (neighbours) {
-    for (const other of neighbours) set.add(other);
-  }
-  return set;
+function fmt(value) {
+  return String(value).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
 }
 
-function refreshHighlight() {
-  if (view.hoverId) {
-    view.highlight = neighbourHood(view.hoverId);
-  } else if (view.searchMatches.size > 0) {
-    view.highlight = new Set(view.searchMatches);
-  } else if (view.selectedId) {
-    view.highlight = neighbourHood(view.selectedId);
-  } else {
-    view.highlight = null;
-  }
-  graph.nodeColor(nodeColor).linkColor(linkColor);
-}
-
-function nodeColor(node) {
-  if (view.highlight && !view.highlight.has(node.id)) return DIM_NODE_COLOR;
-  return KIND_COLORS[node.kind] || FALLBACK_COLOR;
-}
-
-function linkColor(link) {
-  if (view.highlight) {
-    const source = endpointId(link.source);
-    const target = endpointId(link.target);
-    if (!view.highlight.has(source) || !view.highlight.has(target)) return DIM_LINK_COLOR;
-  }
-  return link.kind === "contains" ? CONTAINS_LINK_COLOR : SIGNAL_LINK_COLOR;
-}
-
-function nodeLabel(node) {
-  return `${node.kind} · ${node.id}`;
-}
-
-function drawLabel(node, ctx, globalScale) {
-  const show =
-    globalScale > LABEL_ZOOM || node.id === view.hoverId || node.id === view.selectedId;
-  if (!show) return;
-  const fontSize = 12 / globalScale;
-  ctx.font = `${fontSize}px ui-sans-serif, system-ui, sans-serif`;
-  ctx.textAlign = "center";
-  ctx.textBaseline = "middle";
-  ctx.fillStyle = "rgba(226, 232, 240, 0.92)";
-  ctx.fillText(node.name || node.id, node.x, node.y + 8 / globalScale);
-}
-
-function setHover(id) {
-  if (view.hoverId === id) return;
-  view.hoverId = id;
-  refreshHighlight();
-}
-
-function buildNeighbours() {
-  view.neighbours = new Map();
-  for (const link of view.rawLinks) {
-    const source = endpointId(link.source);
-    const target = endpointId(link.target);
-    if (!source || !target) continue;
-    addNeighbour(source, target);
-    addNeighbour(target, source);
-  }
-}
-
-function addNeighbour(from, to) {
-  let neighbours = view.neighbours.get(from);
-  if (!neighbours) {
-    neighbours = new Set();
-    view.neighbours.set(from, neighbours);
-  }
-  neighbours.add(to);
-}
-
-function fileIdOf(id) {
-  const node = view.rawById.get(id);
-  if (!node) return "";
-  return node.kind === "file" ? node.id : node.path;
-}
-
-function fileLinks() {
-  const seen = new Set();
-  const links = [];
-  for (const link of view.rawLinks) {
-    if (link.kind === "contains") continue;
-    const source = fileIdOf(endpointId(link.source));
-    const target = fileIdOf(endpointId(link.target));
-    if (!source || !target || source === target) continue;
-    const key = source < target ? `${source}\u0000${target}` : `${target}\u0000${source}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    links.push({ source, target, kind: "references", confidence: link.confidence });
-  }
-  return links;
-}
-
-function updateSearchMatches() {
-  const query = searchInput.value.trim().toLowerCase();
-  view.searchMatches = new Set();
-  if (!query) return;
-  for (const node of view.displayed) {
-    if (node.id.toLowerCase().includes(query)) view.searchMatches.add(node.id);
-  }
-}
-
-function applyFilter() {
-  const nodes = view.filesOnly
-    ? view.rawNodes.filter((node) => node.kind === "file")
-    : view.rawNodes;
-  const links = view.filesOnly ? fileLinks() : view.rawLinks;
-  const shownNodes = nodes.map((node) => ({ ...node }));
-  const shownLinks = links.map((link) => ({ ...link }));
-  view.displayed = shownNodes;
-  view.displayedById = new Map(shownNodes.map((node) => [node.id, node]));
-  updateSearchMatches();
-  graph.graphData({ nodes: shownNodes, links: shownLinks });
-  refreshHighlight();
-}
-
-function setText(id, value) {
+function setText(id, text) {
   const element = document.getElementById(id);
-  if (element) element.textContent = String(value);
-}
-
-function countOr(value, fallback) {
-  return typeof value === "number" ? value : fallback;
-}
-
-function renderHeader(data) {
-  const summary = data.summary || {};
-  document.getElementById("repo-name").textContent = data.root || "repository";
-  const files = view.rawNodes.filter((node) => node.kind === "file").length;
-  setText("count-files", countOr(summary.files, files));
-  setText("count-nodes", countOr(summary.nodes, view.rawNodes.length));
-  setText("count-edges", countOr(summary.edges, view.rawLinks.length));
-  setText("count-unresolved", countOr(summary.unresolved_refs, 0));
-}
-
-async function load() {
-  try {
-    const response = await fetch("/api/graph");
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const data = await response.json();
-    view.rawNodes = Array.isArray(data.nodes) ? data.nodes : [];
-    view.rawLinks = Array.isArray(data.links) ? data.links : [];
-    view.rawById = new Map(view.rawNodes.map((node) => [node.id, node]));
-    buildNeighbours();
-    renderHeader(data);
-    applyFilter();
-    statusLine.classList.add("hidden");
-  } catch (error) {
-    statusLine.textContent = `could not load graph: ${error.message}`;
-  }
+  if (element) element.textContent = String(text);
 }
 
 function element(tag, className, text) {
@@ -225,6 +96,661 @@ function element(tag, className, text) {
   return node;
 }
 
+function dirname(path) {
+  const cut = path.lastIndexOf("/");
+  return cut < 0 ? "" : path.slice(0, cut);
+}
+
+function parentScope(scope) {
+  if (!scope) return "";
+  return scope.split("/").slice(0, -1).join("/");
+}
+
+function groupOf(path, depth) {
+  const parts = path.split("/").slice(0, -1);
+  return parts.slice(0, depth).join("/") || "(root)";
+}
+
+function formatTime(ms) {
+  const date = new Date(ms);
+  const pad = (value) => String(value).padStart(2, "0");
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+const colorCache = new Map();
+
+function rgbOf(color) {
+  const cached = colorCache.get(color);
+  if (cached) return cached;
+  let rgb = [128, 128, 128];
+  if (color.startsWith("#") && color.length === 7) {
+    rgb = [
+      parseInt(color.slice(1, 3), 16),
+      parseInt(color.slice(3, 5), 16),
+      parseInt(color.slice(5, 7), 16),
+    ];
+  }
+  colorCache.set(color, rgb);
+  return rgb;
+}
+
+function withAlpha(color, alpha) {
+  const [red, green, blue] = rgbOf(color);
+  return `rgba(${red}, ${green}, ${blue}, ${alpha})`;
+}
+
+function blend(from, to, amount) {
+  const a = rgbOf(from);
+  const b = rgbOf(to);
+  const mix = (index) => Math.round(a[index] + (b[index] - a[index]) * amount);
+  return `rgb(${mix(0)}, ${mix(1)}, ${mix(2)})`;
+}
+
+// ---------------------------------------------------------------------------
+// canvas sizing and geometry
+// ---------------------------------------------------------------------------
+
+function resize() {
+  const rect = canvas.parentElement.getBoundingClientRect();
+  width = Math.max(1, Math.round(rect.width));
+  height = Math.max(1, Math.round(rect.height));
+  dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.round(width * dpr);
+  canvas.height = Math.round(height * dpr);
+  canvas.style.width = `${width}px`;
+  canvas.style.height = `${height}px`;
+  state.geometry = null;
+  state.dirty = true;
+}
+
+function geometry() {
+  const view = state.view;
+  if (!view) {
+    return {
+      geoms: new Map(),
+      left: 0,
+      right: 0,
+      top: 0,
+      bottom: 0,
+      bands: 1,
+      bandHeight: 0,
+    };
+  }
+  const cached = state.geometry;
+  if (cached && cached.view === view && cached.width === width && cached.height === height) {
+    return cached.value;
+  }
+  const left = Math.min(LEFT_MARGIN, Math.max(90, width * 0.3));
+  const right = Math.max(left + 80, width - RIGHT_MARGIN);
+  const top = 14;
+  const bottom = Math.max(top + 80, height - 18);
+  const bands = Math.max(1, view.layers + (view.unconnected_layer !== null ? 1 : 0));
+  const bandHeight = (bottom - top) / bands;
+
+  const subRows = new Map();
+  for (const node of view.nodes) {
+    subRows.set(node.layer, Math.max(subRows.get(node.layer) || 1, node.sub + 1));
+  }
+
+  const maxSize = Math.max(1, ...view.nodes.map((node) => node.size));
+  const geoms = new Map();
+  for (const node of view.nodes) {
+    const rows = subRows.get(node.layer) || 1;
+    const x = left + (right - left) * node.x;
+    const y = top + node.layer * bandHeight + ((node.sub + 0.5) * bandHeight) / rows;
+    const radius = 3 + 9 * Math.sqrt(Math.max(0, node.size) / maxSize);
+    geoms.set(node.id, { node, x, y, r: radius });
+  }
+  const value = { geoms, left, right, top, bottom, bands, bandHeight };
+  state.geometry = { view, width, height, value };
+  return value;
+}
+
+function topQuartile(nodes) {
+  if (nodes.length === 0) return 0;
+  const sizes = nodes.map((node) => node.size).sort((a, b) => a - b);
+  const index = Math.max(0, Math.ceil(sizes.length * 0.75) - 1);
+  return sizes[index];
+}
+
+// ---------------------------------------------------------------------------
+// drawing
+// ---------------------------------------------------------------------------
+
+function draw(now) {
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, width, height);
+  const view = state.view;
+  if (!view) return;
+  const geo = geometry();
+  drawBands(view, geo);
+  ctx.save();
+  ctx.translate(state.pan.x, state.pan.y);
+  ctx.scale(state.zoom, state.zoom);
+  drawLinks(view, geo, now);
+  drawNodes(view, geo, now);
+  drawLabels(view, geo);
+  ctx.restore();
+}
+
+function drawBands(view, geo) {
+  const unconnected = view.unconnected_layer;
+  const unconnectedCount =
+    unconnected === null ? 0 : view.nodes.filter((node) => node.layer === unconnected).length;
+  ctx.textAlign = "left";
+  ctx.textBaseline = "top";
+  ctx.font = "600 10px ui-monospace, Consolas, monospace";
+  for (let band = 0; band < geo.bands; band += 1) {
+    ctx.fillStyle = band % 2 ? "rgba(255,255,255,.012)" : "rgba(255,255,255,.028)";
+    ctx.fillRect(0, geo.top + band * geo.bandHeight, width, geo.bandHeight);
+    ctx.fillStyle = "#5d6573";
+    const label =
+      unconnected !== null && band === unconnected
+        ? `${unconnectedCount}  UNCONNECTED`
+        : `${band + 1}  LAYER`;
+    ctx.fillText(label, Math.max(8, geo.left - 86), geo.top + band * geo.bandHeight + 8);
+  }
+}
+
+function drawnLinks(view) {
+  const total = view.links.length;
+  if (total === 0 || state.drawn >= 1) return view.links;
+  if (state.drawn < 0.5) {
+    const count = Math.max(Math.min(30, total), Math.ceil(total * 0.15));
+    return view.links.slice(0, Math.min(total, count));
+  }
+  return view.links.slice(0, Math.ceil(total * 0.5));
+}
+
+function focusSet() {
+  if (state.hover) return neighbourSet(state.hover);
+  if (state.searchMatches.size > 0) return state.searchMatches;
+  if (state.selected) return neighbourSet(state.selected);
+  return null;
+}
+
+function neighbourSet(id) {
+  const set = new Set([id]);
+  for (const link of state.view ? state.view.links : []) {
+    if (link.source === id) set.add(link.target);
+    if (link.target === id) set.add(link.source);
+  }
+  return set;
+}
+
+function offscreen(geom, geo) {
+  const x = state.pan.x + state.zoom * geom.x;
+  const y = state.pan.y + state.zoom * geom.y;
+  return x < -60 || x > width + 60 || y < geo.top - 60 || y > geo.bottom + 60;
+}
+
+function pulseActive(id, now) {
+  const expiry = state.pulse.get(id);
+  return expiry !== undefined && expiry > now;
+}
+
+function curveOf(from, to) {
+  const dy = Math.max(40, Math.abs(to.y - from.y) * 0.5);
+  const down = to.y > from.y;
+  return {
+    c1x: from.x,
+    c1y: from.y + (down ? dy : -dy),
+    c2x: to.x,
+    c2y: to.y + (down ? -dy : dy),
+  };
+}
+
+function curvePoint(from, curve, to, t) {
+  const mt = 1 - t;
+  const a = mt * mt * mt;
+  const b = 3 * mt * mt * t;
+  const c = 3 * mt * t * t;
+  const d = t * t * t;
+  return {
+    x: a * from.x + b * curve.c1x + c * curve.c2x + d * to.x,
+    y: a * from.y + b * curve.c1y + c * curve.c2y + d * to.y,
+  };
+}
+
+function drawLinks(view, geo, now) {
+  const links = drawnLinks(view);
+  if (links.length === 0) return;
+  const maxWeight = Math.max(1, ...links.map((link) => link.weight));
+  const focus = focusSet();
+  const pulseLinks = [];
+  for (const link of links) {
+    const from = geo.geoms.get(link.source);
+    const to = geo.geoms.get(link.target);
+    if (!from || !to) continue;
+    if (offscreen(from, geo) && offscreen(to, geo)) continue;
+    const curve = curveOf(from, to);
+    const sourcePulsing = pulseActive(link.source, now);
+    const targetPulsing = pulseActive(link.target, now);
+    const forward = to.node.layer > from.node.layer;
+    let stroke;
+    if (sourcePulsing || targetPulsing) {
+      stroke = `rgba(${BLUE}, .8)`;
+      pulseLinks.push({ from, to, curve, sourcePulsing });
+    } else {
+      stroke = `rgba(${GOLD}, ${forward ? 0.55 : 0.22})`;
+    }
+    let alpha = 1;
+    if (focus && !(focus.has(link.source) && focus.has(link.target))) alpha = 0.1;
+    ctx.globalAlpha = alpha;
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = (0.6 + 3.2 * Math.sqrt(link.weight / maxWeight)) / state.zoom;
+    ctx.setLineDash(forward ? [] : [4 / state.zoom, 4 / state.zoom]);
+    ctx.beginPath();
+    ctx.moveTo(from.x, from.y);
+    ctx.bezierCurveTo(curve.c1x, curve.c1y, curve.c2x, curve.c2y, to.x, to.y);
+    ctx.stroke();
+  }
+  ctx.setLineDash([]);
+  ctx.globalAlpha = 1;
+
+  for (const link of pulseLinks) {
+    const start = link.sourcePulsing ? link.from : link.to;
+    const end = link.sourcePulsing ? link.to : link.from;
+    const reverse = !link.sourcePulsing;
+    for (let index = 0; index < 3; index += 1) {
+      const phase = ((now / 1200 + index / 3) % 1 + 1) % 1;
+      const t = reverse ? 1 - phase : phase;
+      const point = curvePoint(start, curveOf(start, end), end, t);
+      ctx.fillStyle = withAlpha(CHANGED_COLOR, 0.9);
+      ctx.beginPath();
+      ctx.arc(point.x, point.y, 2.2 / state.zoom, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+}
+
+function nodeColor(node, now) {
+  const base = KIND_COLORS[node.kind] || OTHER_COLOR;
+  const stamp = Math.max(state.changedAt.get(node.id) || 0, state.tint.get(node.id) || 0);
+  if (!stamp) return base;
+  const age = now - stamp;
+  if (age < 0 || age >= TINT_MS) return base;
+  return blend(base, CHANGED_COLOR, 1 - age / TINT_MS);
+}
+
+function drawPulse(geom, now) {
+  const expiry = state.pulse.get(geom.node.id);
+  if (expiry === undefined) return;
+  const progress = 1 - (expiry - now) / PULSE_MS;
+  for (const offset of [0, 0.4]) {
+    const phase = ((progress + offset) % 1 + 1) % 1;
+    ctx.strokeStyle = withAlpha(CHANGED_COLOR, 0.6 * (1 - phase));
+    ctx.lineWidth = 2 / state.zoom;
+    ctx.beginPath();
+    ctx.arc(geom.x, geom.y, geom.r + 6 + phase * 44, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+}
+
+function drawNodes(view, geo, now) {
+  const focus = focusSet();
+  for (const node of view.nodes) {
+    const geom = geo.geoms.get(node.id);
+    if (!geom || offscreen(geom, geo)) continue;
+    const dim = focus !== null && !focus.has(node.id);
+    ctx.globalAlpha = dim ? 0.15 : 1;
+    const color = nodeColor(node, now);
+    ctx.fillStyle = withAlpha(color, 0.13);
+    ctx.beginPath();
+    ctx.arc(geom.x, geom.y, geom.r + 7, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.6 / state.zoom;
+    ctx.beginPath();
+    ctx.arc(geom.x, geom.y, geom.r + 3, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.arc(geom.x, geom.y, Math.max(2, geom.r * 0.45), 0, Math.PI * 2);
+    ctx.fill();
+    if (pulseActive(node.id, now)) drawPulse(geom, now);
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawLabels(view, geo) {
+  const threshold = topQuartile(view.nodes.filter((node) => node.kind !== "package"));
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  const fontSize = 11 / state.zoom;
+  ctx.font = `600 ${fontSize}px ui-sans-serif, system-ui, sans-serif`;
+  for (const node of view.nodes) {
+    const geom = geo.geoms.get(node.id);
+    if (!geom || offscreen(geom, geo)) continue;
+    const show =
+      node.kind === "package" ||
+      node.size >= threshold ||
+      node.id === state.hover ||
+      node.id === state.selected ||
+      state.zoom >= LABEL_ZOOM;
+    if (!show) continue;
+    const label = node.label.length > 34 ? `${node.label.slice(0, 31)}…` : node.label;
+    const offset = (geom.r + 8) / state.zoom;
+    ctx.fillStyle = "rgba(230, 233, 239, .92)";
+    ctx.fillText(label, geom.x + offset, geom.y + 1 / state.zoom);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// camera and hit testing
+// ---------------------------------------------------------------------------
+
+function zoomAround(px, py, factor) {
+  const next = clamp(state.zoom * factor, ZOOM_MIN, ZOOM_MAX);
+  const ratio = next / state.zoom;
+  state.pan.x = px - (px - state.pan.x) * ratio;
+  state.pan.y = py - (py - state.pan.y) * ratio;
+  state.zoom = next;
+  state.dirty = true;
+}
+
+function hitTest(px, py) {
+  if (!state.view) return null;
+  const geo = geometry();
+  const wx = (px - state.pan.x) / state.zoom;
+  const wy = (py - state.pan.y) / state.zoom;
+  let best = null;
+  let bestDistance = Infinity;
+  for (const geom of geo.geoms.values()) {
+    const distance = Math.hypot(wx - geom.x, wy - geom.y);
+    if (distance <= geom.r + 8 / state.zoom && distance < bestDistance) {
+      best = geom.node;
+      bestDistance = distance;
+    }
+  }
+  return best;
+}
+
+function centerNode(id) {
+  const geo = geometry();
+  const geom = geo.geoms.get(id);
+  if (!geom) return;
+  state.pan.x = (geo.left + geo.right) / 2 - state.zoom * geom.x;
+  state.pan.y = (geo.top + geo.bottom) / 2 - state.zoom * geom.y;
+  state.dirty = true;
+}
+
+// ---------------------------------------------------------------------------
+// data loading
+// ---------------------------------------------------------------------------
+
+async function loadGraph() {
+  try {
+    const response = await fetch("/api/graph");
+    if (!response.ok) return;
+    const data = await response.json();
+    state.root = data.root || "repository";
+    state.summary = data.summary || null;
+    setText("repo-name", state.root);
+    updateStats();
+  } catch (error) {
+    console.error("graph request failed", error);
+  }
+}
+
+async function loadView(keepCamera) {
+  const token = ++state.viewToken;
+  const params = new URLSearchParams({ level: state.level, scope: state.scope });
+  try {
+    const response = await fetch(`/api/view?${params.toString()}`);
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const view = await response.json();
+    if (token !== state.viewToken) return;
+    if (!keepCamera) {
+      state.pan.x = 0;
+      state.pan.y = 0;
+      state.zoom = 1;
+    }
+    state.view = view;
+    state.viewSeq = view.seq || 0;
+    state.boards = Array.isArray(view.boards) ? view.boards : [];
+    state.index = new Map(view.nodes.map((node) => [node.id, node]));
+    state.changedAt = new Map();
+    for (const node of view.nodes) {
+      if (node.changed_at) {
+        const stamp = Date.parse(node.changed_at);
+        if (!Number.isNaN(stamp)) state.changedAt.set(node.id, stamp);
+      }
+    }
+    state.hover = null;
+    state.selected = null;
+    state.searchMatches = new Set();
+    state.geometry = null;
+    state.dirty = true;
+    renderBoards();
+    renderCrumbs();
+    renderLegend();
+    updateCard();
+    applySearch(false);
+    if (state.pendingSelect) {
+      const id = state.pendingSelect;
+      state.pendingSelect = null;
+      openDetail(id);
+    }
+  } catch (error) {
+    console.error("view request failed", error);
+  }
+}
+
+async function loadFeed() {
+  const after = Math.max(0, state.viewSeq - MAX_EVENTS);
+  try {
+    const response = await fetch(`/api/events?after=${after}`);
+    if (!response.ok) return;
+    const events = await response.json();
+    for (const event of events) {
+      if (event.type !== "node.changed") continue;
+      const stamp = Date.parse(event.ts);
+      state.changeTimes.push(Number.isNaN(stamp) ? Date.now() : stamp);
+      const changes = Array.isArray(event.payload.changes) ? event.payload.changes : [];
+      for (const change of changes) addFeedRow(event.seq, event.ts, change);
+    }
+    updateStats();
+  } catch (error) {
+    console.error("event request failed", error);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// header, boards, crumbs, stats, legend
+// ---------------------------------------------------------------------------
+
+function updateStats() {
+  const summary = state.summary || {};
+  setText("stat-files", fmt(summary.files || 0));
+  setText("stat-symbols", fmt(summary.nodes || 0));
+  setText("stat-edges", fmt(summary.edges || 0));
+  setText("stat-unresolved", fmt(summary.unresolved_refs || 0));
+  const cutoff = Date.now() - TINT_MS;
+  state.changeTimes = state.changeTimes.filter((stamp) => stamp >= cutoff);
+  setText("stat-changed", fmt(state.changeTimes.length));
+  setText("live-text", `live · watching ${fmt(summary.files || 0)} files`);
+}
+
+function setLive(connected) {
+  const dot = document.getElementById("live-dot");
+  dot.classList.toggle("offline", !connected);
+}
+
+function renderBoards() {
+  const nav = document.getElementById("boards");
+  nav.replaceChildren();
+  const summary = state.summary || {};
+  const boards = [
+    { scope: "", label: "ALL", files: summary.files || 0, symbols: summary.nodes || 0 },
+    ...state.boards,
+  ];
+  for (const board of boards) {
+    const button = document.createElement("button");
+    button.type = "button";
+    const active = state.level === "packages" && state.scope === board.scope;
+    button.classList.toggle("on", active);
+    button.append(element("b", "", String(board.label).toUpperCase()));
+    button.append(element("span", "", `${fmt(board.files)} files · ${fmt(board.symbols)} symbols`));
+    button.addEventListener("click", () => navigate("packages", board.scope, false));
+    nav.append(button);
+  }
+}
+
+function crumb(label, onClick, active) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = label;
+  if (active) button.classList.add("on");
+  button.addEventListener("click", onClick);
+  return button;
+}
+
+function renderCrumbs() {
+  const crumbs = document.getElementById("crumbs");
+  crumbs.replaceChildren();
+  const separator = () => {
+    const span = element("span", "sep", "›");
+    return span;
+  };
+  crumbs.append(crumb("Architecture", () => navigate("packages", "", false), state.level === "packages"));
+  crumbs.append(separator());
+  crumbs.append(
+    crumb(
+      "Files",
+      () => navigate("files", state.scopeIsFile ? dirname(state.scope) : state.scope, false),
+      state.level === "files",
+    ),
+  );
+  crumbs.append(separator());
+  const symbolsScope = state.scope;
+  if (state.scopeIsFile || (state.level === "symbols" && state.scope)) {
+    crumbs.append(crumb("Symbols", () => navigate("symbols", symbolsScope, true), state.level === "symbols"));
+  } else {
+    const disabled = document.createElement("button");
+    disabled.type = "button";
+    disabled.textContent = "Symbols";
+    disabled.disabled = true;
+    crumbs.append(disabled);
+  }
+  if (state.scope) crumbs.append(element("span", "scope", state.scope));
+}
+
+function signalCount() {
+  if (!state.view) return 0;
+  const cutoff = Date.now() - TINT_MS;
+  let count = 0;
+  for (const node of state.view.nodes) {
+    const stamp = Math.max(state.changedAt.get(node.id) || 0, state.tint.get(node.id) || 0);
+    if (stamp >= cutoff) count += 1;
+  }
+  return count;
+}
+
+function renderLegend() {
+  let calls = 0;
+  let references = 0;
+  if (state.view) {
+    for (const link of state.view.links) {
+      calls += link.calls;
+      references += link.references;
+    }
+  }
+  setText("legend-calls", fmt(calls));
+  setText("legend-references", fmt(references));
+  setText("legend-signal", fmt(signalCount()));
+}
+
+// ---------------------------------------------------------------------------
+// navigation, search and hover
+// ---------------------------------------------------------------------------
+
+async function navigate(level, scope, scopeIsFile) {
+  if (state.level === level && state.scope === scope) return;
+  closeDetail();
+  state.level = level;
+  state.scope = scope;
+  state.scopeIsFile = scopeIsFile;
+  state.hover = null;
+  state.searchMatches = new Set();
+  searchInput.value = "";
+  await loadView(false);
+}
+
+function goUp() {
+  if (state.level === "symbols") {
+    navigate("files", state.scopeIsFile ? dirname(state.scope) : state.scope, false);
+  } else if (state.level === "files") {
+    navigate("packages", parentScope(state.scope), false);
+  } else if (state.scope) {
+    navigate("packages", "", false);
+  }
+}
+
+function activate(node) {
+  if (!node) return;
+  if (node.kind === "package") {
+    navigate("files", node.id, false);
+  } else if (node.kind === "file") {
+    navigate("symbols", node.id, true);
+  } else {
+    openDetail(node.id);
+  }
+}
+
+function applySearch(center) {
+  const query = searchInput.value.trim().toLowerCase();
+  state.searchMatches = new Set();
+  if (query && state.view) {
+    for (const node of state.view.nodes) {
+      if (node.label.toLowerCase().includes(query) || node.id.toLowerCase().includes(query)) {
+        state.searchMatches.add(node.id);
+      }
+    }
+  }
+  if (center) {
+    const first = state.searchMatches.values().next().value;
+    if (first) centerNode(first);
+  }
+  state.dirty = true;
+}
+
+function setHover(id) {
+  if (state.hover === id) return;
+  state.hover = id;
+  updateCard();
+  state.dirty = true;
+}
+
+function updateCard() {
+  if (!state.hover || !state.view || !detail.classList.contains("hidden")) {
+    card.classList.add("hidden");
+    return;
+  }
+  const node = state.index.get(state.hover);
+  if (!node) {
+    card.classList.add("hidden");
+    return;
+  }
+  let incoming = 0;
+  let outgoing = 0;
+  for (const link of state.view.links) {
+    if (link.target === node.id) incoming += link.weight;
+    if (link.source === node.id) outgoing += link.weight;
+  }
+  card.replaceChildren();
+  card.append(element("b", "", node.label));
+  card.append(element("div", "meta", `${node.kind} · size ${fmt(node.size)}`));
+  card.append(element("div", "meta", `${fmt(incoming)} in · ${fmt(outgoing)} out`));
+  const hint = node.kind === "package" || node.kind === "file" ? "CLICK TO OPEN" : "CLICK FOR DETAILS";
+  card.append(element("div", "tag", hint));
+  card.classList.remove("hidden");
+}
+
+// ---------------------------------------------------------------------------
+// detail panel
+// ---------------------------------------------------------------------------
+
 function connectionList(title, edges, otherKey) {
   const fragment = document.createDocumentFragment();
   fragment.append(element("h3", "", `${title} (${edges.length})`));
@@ -232,15 +758,15 @@ function connectionList(title, edges, otherKey) {
     fragment.append(element("div", "meta", "none"));
     return fragment;
   }
-  const list = element("ul");
+  const list = document.createElement("ul");
   for (const edge of edges) {
     const other = edge[otherKey];
-    const item = element("li");
+    const item = document.createElement("li");
     const button = element("button", "edge");
     button.type = "button";
     button.append(element("span", "kind", edge.kind));
     button.append(document.createTextNode(other));
-    button.addEventListener("click", () => selectNode(other));
+    button.addEventListener("click", () => openDetail(other));
     item.append(button);
     list.append(item);
   }
@@ -248,80 +774,347 @@ function connectionList(title, edges, otherKey) {
   return fragment;
 }
 
-function renderPanel(data) {
+function renderDetail(data) {
+  detail.replaceChildren();
+  const close = element("button", "close", "×");
+  close.type = "button";
+  close.setAttribute("aria-label", "Close details");
+  close.addEventListener("click", closeDetail);
+  detail.append(close);
   const node = data.node;
-  panel.replaceChildren();
-
-  const closeButton = element("button", "close", "×");
-  closeButton.type = "button";
-  closeButton.setAttribute("aria-label", "Close panel");
-  closeButton.addEventListener("click", () => {
-    view.selectedId = null;
-    panel.classList.add("hidden");
-    refreshHighlight();
-  });
-  panel.append(closeButton);
-
-  panel.append(element("h2", "", node.id));
-  panel.append(
+  detail.append(element("h2", "", node.id));
+  detail.append(
     element(
       "div",
       "meta",
       `${node.kind} · ${node.lang} · ${node.path}:${node.start_line}-${node.end_line}`,
     ),
   );
-  panel.append(connectionList("Incoming", data.incoming, "src"));
-  panel.append(connectionList("Outgoing", data.outgoing, "dst"));
-  panel.append(element("h3", "", "Snippet"));
-  panel.append(element("pre", "", data.snippet || ""));
+  detail.append(connectionList("Incoming", data.incoming, "src"));
+  detail.append(connectionList("Outgoing", data.outgoing, "dst"));
+  detail.append(element("h3", "", "Snippet"));
+  detail.append(element("pre", "", data.snippet || ""));
+  detail.classList.remove("hidden");
+  card.classList.add("hidden");
 }
 
-async function selectNode(id) {
-  view.selectedId = id;
-  refreshHighlight();
-  const node = view.displayedById.get(id);
-  if (node && typeof node.x === "number") {
-    graph.centerAt(node.x, node.y, 500);
-  }
-  panel.classList.remove("hidden");
-  panel.replaceChildren(element("div", "meta", "loading…"));
+async function openDetail(id) {
+  state.selected = id;
+  detail.classList.remove("hidden");
+  detail.replaceChildren(element("div", "meta", "loading…"));
+  card.classList.add("hidden");
+  state.dirty = true;
   try {
     const response = await fetch(`/api/node/${encodeURIComponent(id)}`);
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    renderPanel(await response.json());
+    renderDetail(await response.json());
   } catch (error) {
-    panel.replaceChildren(element("div", "meta", `could not load ${id}: ${error.message}`));
+    detail.replaceChildren(element("div", "meta", `could not load ${id}: ${error.message}`));
   }
 }
 
-searchInput.addEventListener("input", () => {
-  updateSearchMatches();
-  refreshHighlight();
-  const firstId = view.searchMatches.values().next().value;
-  if (firstId) {
-    const node = view.displayedById.get(firstId);
-    if (node && typeof node.x === "number") {
-      graph.centerAt(node.x, node.y, 700);
-      graph.zoom(3, 700);
+function closeDetail() {
+  state.selected = null;
+  detail.classList.add("hidden");
+  card.classList.add("hidden");
+  state.dirty = true;
+}
+
+// ---------------------------------------------------------------------------
+// feed
+// ---------------------------------------------------------------------------
+
+function addFeedRow(seq, timestamp, change) {
+  const key = `${seq}:${change.id}:${change.change}`;
+  if (state.feedKeys.has(key)) return;
+  const stamp = Date.parse(timestamp);
+  state.feedKeys.add(key);
+  state.feed.push({ seq, stamp: Number.isNaN(stamp) ? Date.now() : stamp, change });
+  state.feed.sort((a, b) => b.seq - a.seq);
+  if (state.feed.length > MAX_FEED) {
+    const dropped = state.feed.splice(MAX_FEED);
+    for (const row of dropped) state.feedKeys.delete(`${row.seq}:${row.change.id}:${row.change.change}`);
+  }
+  renderFeed();
+}
+
+function renderFeed() {
+  feedBody.replaceChildren();
+  for (const row of state.feed) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = `feed-row${row.change.change === "removed" ? " removed" : ""}`;
+    button.title = `${row.change.change} · ${row.change.id}`;
+    button.append(element("span", "time", `${formatTime(row.stamp)} · `));
+    button.append(element("span", "what", row.change.change));
+    button.append(document.createTextNode(` · ${row.change.id}`));
+    button.addEventListener("click", () => openFromFeed(row.change));
+    feedBody.append(button);
+  }
+  setText("feed-count", state.feed.length);
+}
+
+async function openFromFeed(change) {
+  state.pendingSelect = change.id;
+  await navigate("symbols", change.path, true);
+}
+
+// ---------------------------------------------------------------------------
+// live signals
+// ---------------------------------------------------------------------------
+
+function memberForChange(change) {
+  const view = state.view;
+  if (!view) return null;
+  if (state.level === "packages") return groupOf(change.path, view.depth || 1);
+  if (state.level === "files") return change.path;
+  return change.id;
+}
+
+function handleEvent(event) {
+  if (event.type === "graph.indexed") {
+    state.summary = event.payload || null;
+    updateStats();
+    const changed = event.payload && event.payload.changed_files;
+    if (Array.isArray(changed) && changed.length > 0) loadView(true);
+    return;
+  }
+  if (event.type !== "node.changed") return;
+  const changes = Array.isArray(event.payload && event.payload.changes) ? event.payload.changes : [];
+  const stamp = Date.parse(event.ts);
+  const now = Number.isNaN(stamp) ? Date.now() : stamp;
+  for (const change of changes) {
+    state.changeTimes.push(now);
+    addFeedRow(event.seq, event.ts, change);
+    if (change.change === "removed") continue;
+    state.tint.set(change.id, now);
+    const member = memberForChange(change);
+    if (member && state.index.has(member)) {
+      state.tint.set(member, now);
+      state.pulse.set(member, Date.now() + PULSE_MS);
     }
+  }
+  updateStats();
+  renderLegend();
+  state.dirty = true;
+}
+
+function connect() {
+  const scheme = location.protocol === "https:" ? "wss:" : "ws:";
+  let socket;
+  try {
+    socket = new WebSocket(`${scheme}//${location.host}/ws`);
+  } catch (error) {
+    console.error("websocket failed", error);
+    scheduleReconnect();
+    return;
+  }
+  state.ws = socket;
+  socket.addEventListener("open", () => {
+    state.retry = 0;
+    setLive(true);
+  });
+  socket.addEventListener("message", (message) => {
+    let parsed;
+    try {
+      parsed = JSON.parse(message.data);
+    } catch (error) {
+      return;
+    }
+    handleEvent(parsed);
+  });
+  socket.addEventListener("close", () => {
+    setLive(false);
+    scheduleReconnect();
+  });
+  socket.addEventListener("error", () => {
+    try {
+      socket.close();
+    } catch (error) {
+      console.error("websocket close failed", error);
+    }
+  });
+}
+
+function scheduleReconnect() {
+  const delay = Math.min(5000, 500 * 2 ** state.retry);
+  state.retry += 1;
+  window.setTimeout(connect, delay);
+}
+
+function hasActivePulse(now) {
+  let active = false;
+  for (const [id, expiry] of state.pulse) {
+    if (expiry > now) {
+      active = true;
+    } else {
+      state.pulse.delete(id);
+    }
+  }
+  return active;
+}
+
+function hasActiveTint(now) {
+  const cutoff = now - TINT_MS;
+  for (const value of state.tint.values()) {
+    if (value >= cutoff) return true;
+  }
+  for (const value of state.changedAt.values()) {
+    if (value >= cutoff) return true;
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// interaction
+// ---------------------------------------------------------------------------
+
+canvas.addEventListener("pointerdown", (event) => {
+  if (event.button !== 0) return;
+  state.pointer = {
+    x: event.clientX,
+    y: event.clientY,
+    moved: false,
+    pan: { x: state.pan.x, y: state.pan.y },
+  };
+  canvas.setPointerCapture(event.pointerId);
+  canvas.classList.add("dragging");
+});
+
+canvas.addEventListener("pointermove", (event) => {
+  const rect = canvas.getBoundingClientRect();
+  const px = event.clientX - rect.left;
+  const py = event.clientY - rect.top;
+  if (state.pointer) {
+    const dx = event.clientX - state.pointer.x;
+    const dy = event.clientY - state.pointer.y;
+    if (Math.abs(dx) > 3 || Math.abs(dy) > 3) state.pointer.moved = true;
+    state.pan.x = state.pointer.pan.x + dx;
+    state.pan.y = state.pointer.pan.y + dy;
+    state.dirty = true;
+    return;
+  }
+  const hit = hitTest(px, py);
+  setHover(hit ? hit.id : null);
+});
+
+canvas.addEventListener("pointerup", (event) => {
+  if (!state.pointer) return;
+  const moved = state.pointer.moved;
+  state.pointer = null;
+  canvas.classList.remove("dragging");
+  if (moved) return;
+  const rect = canvas.getBoundingClientRect();
+  const hit = hitTest(event.clientX - rect.left, event.clientY - rect.top);
+  if (hit) {
+    activate(hit);
+  } else {
+    closeDetail();
   }
 });
 
+canvas.addEventListener("pointerleave", () => {
+  if (!state.pointer) setHover(null);
+});
+
+canvas.addEventListener(
+  "wheel",
+  (event) => {
+    event.preventDefault();
+    const rect = canvas.getBoundingClientRect();
+    const factor = Math.exp(-event.deltaY * 0.0015);
+    zoomAround(event.clientX - rect.left, event.clientY - rect.top, factor);
+  },
+  { passive: false },
+);
+
+document.addEventListener("keydown", (event) => {
+  if (event.key === "/" && document.activeElement !== searchInput) {
+    event.preventDefault();
+    searchInput.focus();
+    return;
+  }
+  if (event.key === "Escape") {
+    if (!detail.classList.contains("hidden")) {
+      closeDetail();
+      return;
+    }
+    if (searchInput.value) {
+      searchInput.value = "";
+      applySearch(false);
+      return;
+    }
+    goUp();
+  }
+});
+
+searchInput.addEventListener("input", () => applySearch(true));
+
 searchInput.addEventListener("keydown", (event) => {
-  if (event.key !== "Escape") return;
-  searchInput.value = "";
-  updateSearchMatches();
-  refreshHighlight();
-  graph.zoom(1.2, 500);
+  if (event.key !== "Enter") return;
+  event.preventDefault();
+  const first = state.searchMatches.values().next().value;
+  if (first) activate(state.index.get(first));
 });
 
-filesOnlyInput.addEventListener("change", () => {
-  view.filesOnly = filesOnlyInput.checked;
-  applyFilter();
+document.getElementById("drawn").addEventListener("click", (event) => {
+  const button = event.target.closest("button");
+  if (!button) return;
+  state.drawn = Number(button.dataset.q);
+  for (const other of document.querySelectorAll("#drawn button")) {
+    other.classList.toggle("on", other === button);
+  }
+  state.dirty = true;
 });
 
-window.addEventListener("resize", () => {
-  graph.width(window.innerWidth).height(window.innerHeight);
+document.getElementById("feed-toggle").addEventListener("click", () => {
+  const collapsed = feedBody.classList.toggle("collapsed");
+  document.getElementById("feed-toggle").setAttribute("aria-expanded", String(!collapsed));
 });
 
-load();
+document.getElementById("zoom-in").addEventListener("click", () => {
+  zoomAround(width / 2, height / 2, 1.25);
+});
+
+document.getElementById("zoom-out").addEventListener("click", () => {
+  zoomAround(width / 2, height / 2, 0.8);
+});
+
+document.getElementById("zoom-fit").addEventListener("click", () => {
+  state.pan.x = 0;
+  state.pan.y = 0;
+  state.zoom = 1;
+  state.dirty = true;
+});
+
+window.addEventListener("resize", resize);
+
+// ---------------------------------------------------------------------------
+// render loop and start
+// ---------------------------------------------------------------------------
+
+function frame() {
+  const now = Date.now();
+  const pulsing = hasActivePulse(now);
+  const tinting = hasActiveTint(now);
+  if (state.dirty || pulsing || (tinting && now - state.lastTintDraw > 400)) {
+    state.dirty = false;
+    state.lastTintDraw = now;
+    draw(now);
+  }
+  window.requestAnimationFrame(frame);
+}
+
+async function init() {
+  resize();
+  renderBoards();
+  renderCrumbs();
+  updateStats();
+  window.requestAnimationFrame(frame);
+  await loadGraph();
+  await loadView(false);
+  connect();
+  await loadFeed();
+}
+
+init();

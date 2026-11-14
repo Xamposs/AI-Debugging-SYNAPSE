@@ -108,7 +108,14 @@ def test_websocket_sends_existing_and_live_events(
 def test_index_html_and_static_assets(client: TestClient) -> None:
     index = client.get("/")
     assert index.status_code == 200
-    assert "force-graph.min.js" in index.text
+    assert "SYNAPSE" in index.text
+    assert "/static/app.js" in index.text
+    assert "force-graph.min.js" not in index.text
+
+    script = client.get("/static/app.js")
+    assert script.status_code == 200
+    assert "requestAnimationFrame" in script.text
+    assert client.get("/static/styles.css").status_code == 200
 
     vendor = client.get("/static/vendor/force-graph.min.js")
     assert vendor.status_code == 200

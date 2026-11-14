@@ -108,18 +108,18 @@ def _serve(root: Path, state_dir: Path, port: int, index_first: bool, watch: boo
 
 
 def _watch(root: Path, state_dir: Path) -> int:
+    summary = Indexer(root, state_dir).index()
+    print(summary.model_dump_json(), file=sys.stderr)
     live = LiveIndexer(root, state_dir, on_changes=_print_changes)
-    _print_changes(live.run_once())
-    live.start()
     idle = threading.Event()
     try:
+        live.start()
         while not idle.wait(0.5):
             pass
     except KeyboardInterrupt:
-        return 0
+        pass
     finally:
         live.stop()
-    return 0
     return 0
 
 
