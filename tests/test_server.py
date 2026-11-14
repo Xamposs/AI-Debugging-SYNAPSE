@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import shutil
+import sys
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -133,3 +134,45 @@ def test_target_repository_is_never_modified(repo: tuple[Path, Path]) -> None:
         test_client.get("/static/vendor/force-graph.min.js")
 
     assert _snapshot(root) == before
+
+
+def test_second_run_while_active_is_409(repo: tuple[Path, Path]) -> None:
+    root, state = repo
+    with TestClient(create_app(root, state)) as client:
+        saved = client.put(
+            "/api/tests/config",
+            json={"command": ["{python}", "-c", "import time; time.sleep(3)"], "auto_run": False},
+        )
+        assert saved.status_code == 200
+        assert client.post("/api/tests/run").status_code == 202
+        assert client.post("/api/tests/run").status_code == 409
+
+
+def test_run_without_an_adapter_is_400(tmp_path: Path) -> None:
+    root = tmp_path / "empty"
+    root.mkdir()
+    with TestClient(create_app(root, tmp_path / "state")) as client:
+        response = client.post("/api/tests/run")
+        assert response.status_code == 400
+        assert response.json()["detail"] == "no test runner detected; set a command"
+
+
+def test_tests_config_round_trip(repo: tuple[Path, Path]) -> None:
+    root, state = repo
+    command = [sys.executable, "-c", "pass"]
+    with TestClient(create_app(root, state)) as client:
+        saved = client.put("/api/tests/config", json={"command": command, "auto_run": True})
+        assert saved.status_code == 200
+        payload = saved.json()
+        assert payload["adapter"] == "custom"
+        assert payload["command"] == command
+        assert payload["auto_run"] is True
+
+        status = client.get("/api/tests/status").json()
+        assert status["adapter"] == "custom"
+        assert status["command"] == command
+        assert status["auto_run"] is True
+
+        cleared = client.put("/api/tests/config", json={"command": None, "auto_run": False})
+        assert cleared.json()["adapter"] == "pytest"
+        assert cleared.json()["auto_run"] is False

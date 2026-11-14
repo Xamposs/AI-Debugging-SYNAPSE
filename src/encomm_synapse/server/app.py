@@ -14,8 +14,10 @@ from fastapi.staticfiles import StaticFiles
 
 import encomm_synapse
 from encomm_synapse.live import LiveIndexer
-from encomm_synapse.model import Edge, Node
+from encomm_synapse.model import Edge, Node, NodeChange
 from encomm_synapse.paths import db_path
+from encomm_synapse.server.security import guard_websocket, install_http_guard
+from encomm_synapse.server.tests import TestService, install_test_api
 from encomm_synapse.store import Store
 from encomm_synapse.view.aggregate import ViewLevel, build_view
 
@@ -47,8 +49,20 @@ def _edge_object(edge: Edge) -> dict[str, Any]:
     }
 
 
-def create_app(root: Path, state_dir: Path, live: LiveIndexer | None = None) -> FastAPI:
-    """Build the application for ``root``, reading state from ``state_dir``."""
+def create_app(
+    root: Path,
+    state_dir: Path,
+    live: LiveIndexer | None = None,
+    allowed_hosts: list[str] | None = None,
+) -> FastAPI:
+    """Build the application for ``root``, reading state from ``state_dir``.
+
+    ``allowed_hosts`` enables the trusted-host check, the strict same-origin check for
+    unsafe methods and the WebSocket origin check. ``None`` keeps the library default.
+    """
+
+    hosts = list(allowed_hosts) if allowed_hosts is not None else None
+    service = TestService(root, state_dir)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -57,11 +71,27 @@ def create_app(root: Path, state_dir: Path, live: LiveIndexer | None = None) -> 
         try:
             yield
         finally:
+            service.stop()
             if live is not None:
                 live.stop()
 
     app = FastAPI(title="SYNAPSE", version=encomm_synapse.__version__, lifespan=lifespan)
+    app.state.test_service = service
     app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
+    if hosts is not None:
+        install_http_guard(app, hosts)
+
+    if live is not None:
+        previous = live.on_changes
+
+        def notify_tests(changes: list[NodeChange]) -> None:
+            if previous is not None:
+                previous(changes)
+            service.notify_change()
+
+        live.on_changes = notify_tests
+
+    install_test_api(app, service)
 
     @app.get("/")
     def index_page() -> FileResponse:
@@ -128,6 +158,8 @@ def create_app(root: Path, state_dir: Path, live: LiveIndexer | None = None) -> 
 
     @app.websocket("/ws")
     async def stream(websocket: WebSocket, after: int | None = None) -> None:
+        if hosts is not None and not await guard_websocket(websocket, hosts):
+            return
         await websocket.accept()
         with Store(db_path(state_dir)) as store:
             seq = store.latest_seq() if after is None else after

@@ -1,0 +1,218 @@
+"""Background test runs, configuration and results for one mounted project."""
+
+from __future__ import annotations
+
+import threading
+import uuid
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel
+
+from encomm_synapse.paths import db_path
+from encomm_synapse.runner.adapters import (
+    Adapter,
+    TestConfig,
+    detect_adapter,
+    load_config,
+    save_config,
+)
+from encomm_synapse.runner.run import TestRunner
+from encomm_synapse.store import Store
+
+AUTO_RUN_DELAY_S = 2.0
+
+
+class RunBusy(Exception):
+    """Another run of this project is already active."""
+
+
+class NoAdapter(Exception):
+    """No test runner could be configured or detected."""
+
+
+class UpdateConfig(BaseModel):
+    """Body of ``PUT /api/tests/config``.
+
+    ``command`` may be omitted to keep the current command; an explicit ``null`` removes it.
+    """
+
+    command: list[str] | None = None
+    auto_run: bool | None = None
+
+
+class TestService:
+    """Owns the single background run of one project and its auto-run debounce."""
+
+    def __init__(self, root: Path, state_dir: Path) -> None:
+        self.root = root.resolve()
+        self.state_dir = state_dir
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._run_id: str | None = None
+        self._timer: threading.Timer | None = None
+        self._pending_after = False
+
+    # -- configuration ---------------------------------------------------
+
+    def config(self) -> TestConfig:
+        """Return the current per-project configuration."""
+        return load_config(self.state_dir)
+
+    def set_config(self, config: TestConfig) -> None:
+        """Persist ``config`` and return it."""
+        save_config(self.state_dir, config)
+
+    def adapter(self) -> Adapter | None:
+        """Return the adapter that a run started now would use."""
+        return detect_adapter(self.root, self.config())
+
+    # -- status and results ----------------------------------------------
+
+    def status(self) -> dict[str, Any]:
+        """Return the payload of ``GET /api/tests/status``."""
+        with self._lock:
+            running = self._thread is not None and self._thread.is_alive()
+            run_id = self._run_id if running else None
+        config = self.config()
+        adapter = self.adapter()
+        return {
+            "running": running,
+            "run_id": run_id,
+            "adapter": adapter.name if adapter is not None else None,
+            "command": list(adapter.command) if adapter is not None else None,
+            "auto_run": config.auto_run,
+            "last_run": self.last_run(),
+        }
+
+    def last_run(self) -> dict[str, Any] | None:
+        """Return the payload of the newest ``test.run.finished`` event."""
+        with Store(db_path(self.state_dir)) as store:
+            event = store.latest_event("test.run.finished")
+        return event.payload if event is not None else None
+
+    def results(self, run_id: str | None = None) -> list[dict[str, Any]]:
+        """Return the ``test.result`` payloads of ``run_id`` (default: the last run)."""
+        if run_id is None:
+            last = self.last_run()
+            run_id = last.get("run_id") if last is not None else None
+        if not isinstance(run_id, str):
+            return []
+        with Store(db_path(self.state_dir)) as store:
+            events = store.events_since(0)
+        return [
+            event.payload
+            for event in events
+            if event.type == "test.result" and event.payload.get("run_id") == run_id
+        ]
+
+    # -- runs ------------------------------------------------------------
+
+    def start(self, trigger: str = "manual") -> str:
+        """Start one background run and return its id."""
+        adapter = self.adapter()
+        if adapter is None:
+            raise NoAdapter("no test runner detected; set a command")
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                raise RunBusy("a test run is already active")
+            run_id = uuid.uuid4().hex[:16]
+            thread = threading.Thread(
+                target=self._work,
+                args=(trigger, run_id),
+                name=f"synapse-tests-{run_id}",
+                daemon=True,
+            )
+            self._thread = thread
+            self._run_id = run_id
+            thread.start()
+        return run_id
+
+    def _work(self, trigger: str, run_id: str) -> None:
+        pending = False
+        try:
+            TestRunner(self.root, self.state_dir).run(trigger=trigger, run_id=run_id)
+        finally:
+            with self._lock:
+                self._thread = None
+                self._run_id = None
+                pending = self._pending_after
+                self._pending_after = False
+        if pending and self.config().auto_run:
+            self._launch_auto()
+
+    def _launch_auto(self) -> None:
+        try:
+            self.start(trigger="auto")
+        except (NoAdapter, RunBusy):
+            with self._lock:
+                self._pending_after = True
+
+    # -- auto-run --------------------------------------------------------
+
+    def notify_change(self) -> None:
+        """Schedule an automatic run two seconds after the last watched change."""
+        if not self.config().auto_run:
+            return
+        with self._lock:
+            if self._timer is not None:
+                self._timer.cancel()
+            timer = threading.Timer(AUTO_RUN_DELAY_S, self._auto_fire)
+            timer.daemon = True
+            self._timer = timer
+            timer.start()
+
+    def _auto_fire(self) -> None:
+        with self._lock:
+            self._timer = None
+            busy = self._thread is not None and self._thread.is_alive()
+            if busy:
+                self._pending_after = True
+        if busy or not self.config().auto_run:
+            return
+        self._launch_auto()
+
+    def stop(self) -> None:
+        """Cancel a pending auto-run timer; a running run is left to finish."""
+        with self._lock:
+            timer, self._timer = self._timer, None
+            self._pending_after = False
+        if timer is not None:
+            timer.cancel()
+
+
+def update_config(service: TestService, body: UpdateConfig) -> dict[str, Any]:
+    """Apply a ``PUT /api/tests/config`` body and return the new status."""
+    current = service.config()
+    command = body.command if "command" in body.model_fields_set else current.command
+    auto_run = body.auto_run if body.auto_run is not None else current.auto_run
+    service.set_config(TestConfig(command=command, auto_run=auto_run, timeout_s=current.timeout_s))
+    return service.status()
+
+
+def install_test_api(app: FastAPI, service: TestService) -> None:
+    """Register the four test endpoints on ``app`` (also under a hub mount)."""
+
+    @app.post("/api/tests/run")
+    def run_tests() -> JSONResponse:
+        try:
+            run_id = service.start("manual")
+        except NoAdapter as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RunBusy as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return JSONResponse({"run_id": run_id}, status_code=202)
+
+    @app.get("/api/tests/status")
+    def tests_status() -> dict[str, Any]:
+        return service.status()
+
+    @app.get("/api/tests/results")
+    def tests_results(run_id: str | None = None) -> list[dict[str, Any]]:
+        return service.results(run_id)
+
+    @app.put("/api/tests/config")
+    def tests_config(body: UpdateConfig) -> dict[str, Any]:
+        return update_config(service, body)

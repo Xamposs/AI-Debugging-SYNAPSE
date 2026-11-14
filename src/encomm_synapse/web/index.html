@@ -11,6 +11,11 @@
       <a class="back" id="back-projects" href="/" hidden>← Projects</a>
       <span class="brand">// SYNAPSE</span>
       <h1><span id="repo-name">repository</span> <span class="accent">map</span></h1>
+      <div class="tests" aria-label="Test runner">
+        <span class="testpill none" id="test-pill">no runner</span>
+        <button class="btn" id="test-run" type="button">Run tests</button>
+        <button class="auto" id="test-auto" type="button" aria-pressed="false">auto</button>
+      </div>
       <div class="live" aria-live="polite">
         <span class="dot offline" id="live-dot" aria-hidden="true"></span>
         <span id="live-text">live · watching 0 files</span>
@@ -26,6 +31,7 @@
       <span><b id="stat-symbols">0</b>symbols</span>
       <span><b id="stat-edges">0</b>edges</span>
       <span><b id="stat-changed">0</b>changed · 10 min</span>
+      <span><b id="stat-failing">0</b>failing</span>
       <span><b id="stat-unresolved">0</b>unresolved refs</span>
     </div>
 
@@ -51,6 +57,10 @@
         <div class="legend">
           <i class="swatch solid blue"></i><span>signal: changed just now</span
           ><em id="legend-signal">0</em>
+        </div>
+        <div class="legend">
+          <i class="swatch solid red"></i><span>failure path</span
+          ><em id="legend-failures">0</em>
         </div>
         <h4>HOW MUCH IS DRAWN</h4>
         <div class="seg" id="drawn">
@@ -81,6 +91,13 @@
           LIVE FEED <span id="feed-count">0</span>
         </button>
         <div class="feed-body" id="feed-body"></div>
+      </section>
+
+      <section class="failures" id="failures">
+        <button type="button" class="feed-head" id="failures-toggle" aria-expanded="true">
+          FAILURES <span id="failure-count">0</span>
+        </button>
+        <div class="failures-body" id="failures-body"></div>
       </section>
 
       <aside class="panel detail hidden" id="detail" aria-live="polite"></aside>

@@ -116,7 +116,7 @@ def _serve(root: Path, state_dir: Path, port: int, index_first: bool, watch: boo
     if index_first:
         Indexer(root, state_dir).index()
     live = LiveIndexer(root, state_dir, on_changes=_print_changes) if watch else None
-    app = create_app(root, state_dir, live)
+    app = create_app(root, state_dir, live, allowed_hosts=["127.0.0.1", "localhost"])
     uvicorn.run(app, host="127.0.0.1", port=port)
     return 0
 

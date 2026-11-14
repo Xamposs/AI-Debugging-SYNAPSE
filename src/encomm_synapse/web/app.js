@@ -13,8 +13,10 @@ const KIND_COLORS = {
 };
 const OTHER_COLOR = "#fbbf24";
 const CHANGED_COLOR = "#60a5fa";
+const FAILURE_COLOR = "#f87171";
 const GOLD = "232, 194, 122";
 const BLUE = "96, 165, 250";
+const RED = "248, 113, 113";
 const LEFT_MARGIN = 340;
 const RIGHT_MARGIN = 360;
 const PULSE_MS = 8000;
@@ -55,6 +57,17 @@ const state = {
   geometry: null,
   ws: null,
   retry: 0,
+  tests: {
+    running: false,
+    adapter: null,
+    autoRun: false,
+    lastRun: null,
+    failures: [],
+    failuresRun: null,
+    selected: null,
+  },
+  nodePaths: new Map(),
+  lastFailureDraw: 0,
 };
 
 // ---------------------------------------------------------------------------
@@ -67,6 +80,10 @@ const searchInput = document.getElementById("search");
 const card = document.getElementById("card");
 const detail = document.getElementById("detail");
 const feedBody = document.getElementById("feed-body");
+const failuresBody = document.getElementById("failures-body");
+const testPill = document.getElementById("test-pill");
+const testRun = document.getElementById("test-run");
+const testAuto = document.getElementById("test-auto");
 
 let width = 1;
 let height = 1;
@@ -246,7 +263,8 @@ function draw(now) {
   ctx.scale(state.zoom, state.zoom);
   drawBands(view, geo);
   drawLinks(view, geo, now);
-  drawNodes(view, geo, now);
+  drawFailurePath(view, geo, now);
+  drawNodes(view, geo, now, failureTouched());
   drawLabels(view, geo);
   ctx.restore();
 }
@@ -409,14 +427,15 @@ function drawPulse(geom, now) {
   }
 }
 
-function drawNodes(view, geo, now) {
+function drawNodes(view, geo, now, touched) {
   const focus = focusSet();
   for (const node of view.nodes) {
     const geom = geo.geoms.get(node.id);
     if (!geom || offscreen(geom, geo)) continue;
     const dim = focus !== null && !focus.has(node.id);
     ctx.globalAlpha = dim ? 0.15 : 1;
-    const color = nodeColor(node, now);
+    let color = nodeColor(node, now);
+    if (touched && touched.has(node.id)) color = blend(color, FAILURE_COLOR, 0.45);
     ctx.fillStyle = withAlpha(color, 0.13);
     ctx.beginPath();
     ctx.arc(geom.x, geom.y, geom.r + 7, 0, Math.PI * 2);
@@ -456,6 +475,99 @@ function drawLabels(view, geo) {
     ctx.fillStyle = "rgba(230, 233, 239, .92)";
     ctx.fillText(label, geom.x + offset, geom.y + 1 / state.zoom);
   }
+}
+
+// ---------------------------------------------------------------------------
+// failures on the map
+// ---------------------------------------------------------------------------
+
+function memberForId(id) {
+  const view = state.view;
+  if (!view) return null;
+  const path = state.nodePaths.get(id) || String(id).split("::")[0];
+  if (state.level === "packages") return groupOf(path, view.depth || 1);
+  if (state.level === "files") return path;
+  return id;
+}
+
+function failureMembers(failure) {
+  const view = state.view;
+  if (!view || !failure) return [];
+  const members = [];
+  for (const id of failure.failure_path || []) {
+    const member = memberForId(id);
+    if (!member || !state.index.has(member)) continue;
+    if (members[members.length - 1] !== member) members.push(member);
+  }
+  return members;
+}
+
+function selectedFailure() {
+  const selected = state.tests.selected;
+  if (selected && state.tests.failures.includes(selected)) return selected;
+  return state.tests.failures.length > 0 ? state.tests.failures[0] : null;
+}
+
+function failureTouched() {
+  const touched = new Set();
+  if (!state.view) return touched;
+  for (const failure of state.tests.failures) {
+    for (const member of failureMembers(failure)) touched.add(member);
+  }
+  return touched;
+}
+
+function drawFailurePath(view, geo, now) {
+  const failure = selectedFailure();
+  if (!failure) return;
+  const points = failureMembers(failure)
+    .map((id) => geo.geoms.get(id))
+    .filter((geom) => geom !== undefined);
+  if (points.length === 0) return;
+
+  for (let index = 0; index < points.length - 1; index += 1) {
+    const from = points[index];
+    const to = points[index + 1];
+    const curve = curveOf(from, to);
+    ctx.strokeStyle = `rgba(${RED}, .8)`;
+    ctx.lineWidth = 2.2 / state.zoom;
+    ctx.setLineDash([]);
+    ctx.beginPath();
+    ctx.moveTo(from.x, from.y);
+    ctx.bezierCurveTo(curve.c1x, curve.c1y, curve.c2x, curve.c2y, to.x, to.y);
+    ctx.stroke();
+    for (let dot = 0; dot < 3; dot += 1) {
+      const phase = (((now / 900 + dot / 3) % 1) + 1) % 1;
+      const point = curvePoint(from, curve, to, phase);
+      ctx.fillStyle = `rgba(${RED}, .95)`;
+      ctx.beginPath();
+      ctx.arc(point.x, point.y, 2.4 / state.zoom, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  for (const point of points) {
+    ctx.strokeStyle = `rgba(${RED}, .9)`;
+    ctx.lineWidth = 1.8 / state.zoom;
+    ctx.beginPath();
+    ctx.arc(point.x, point.y, point.r + 5, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  const last = points[points.length - 1];
+  const phase = (now / 1400) % 1;
+  ctx.strokeStyle = `rgba(${RED}, ${0.7 * (1 - phase)})`;
+  ctx.lineWidth = 2 / state.zoom;
+  ctx.beginPath();
+  ctx.arc(last.x, last.y, last.r + 8 + phase * 24, 0, Math.PI * 2);
+  ctx.stroke();
+
+  const label = failure.name || failure.test_id;
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  ctx.font = `700 ${11 / state.zoom}px ui-monospace, Consolas, monospace`;
+  ctx.fillStyle = `rgba(${RED}, .95)`;
+  ctx.fillText(label, last.x + (last.r + 10) / state.zoom, last.y);
 }
 
 // ---------------------------------------------------------------------------
@@ -508,6 +620,7 @@ async function loadGraph() {
     const data = await response.json();
     state.root = data.root || "repository";
     state.summary = data.summary || null;
+    state.nodePaths = new Map((data.nodes || []).map((node) => [node.id, node.path]));
     setText("repo-name", state.root);
     updateStats();
   } catch (error) {
@@ -587,6 +700,10 @@ function updateStats() {
   const cutoff = Date.now() - TINT_MS;
   state.changeTimes = state.changeTimes.filter((stamp) => stamp >= cutoff);
   setText("stat-changed", fmt(state.changeTimes.length));
+  const failing = state.tests.failures.length;
+  setText("stat-failing", fmt(failing));
+  const failingLabel = document.getElementById("stat-failing");
+  if (failingLabel) failingLabel.classList.toggle("danger", failing > 0);
   setText("live-text", `live · watching ${fmt(summary.files || 0)} files`);
 }
 
@@ -677,6 +794,7 @@ function renderLegend() {
   setText("legend-calls", fmt(calls));
   setText("legend-references", fmt(references));
   setText("legend-signal", fmt(signalCount()));
+  setText("legend-failures", fmt(state.tests.failures.length));
 }
 
 // ---------------------------------------------------------------------------
@@ -878,6 +996,191 @@ async function openFromFeed(change) {
 }
 
 // ---------------------------------------------------------------------------
+// tests: status pill, failures panel and actions
+// ---------------------------------------------------------------------------
+
+function firstLine(text) {
+  if (!text) return "";
+  const line = String(text).split("\n")[0].trim();
+  return line;
+}
+
+function renderFailures() {
+  failuresBody.replaceChildren();
+  if (state.tests.failures.length === 0) {
+    failuresBody.append(element("div", "meta", "no failures"));
+  }
+  for (const failure of state.tests.failures) {
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = `failure-row${state.tests.selected === failure ? " on" : ""}`;
+    row.title = failure.test_id || "";
+    row.append(element("span", "name", failure.name || failure.test_id));
+    row.append(element("div", "message", firstLine(failure.message) || failure.status));
+    const path = failure.failure_path || [];
+    row.append(element("div", "where", path.length > 0 ? path[path.length - 1] : failure.test_id));
+    row.addEventListener("click", () => {
+      state.tests.selected = failure;
+      renderFailures();
+      renderTests();
+    });
+    row.addEventListener("dblclick", () => {
+      openFailure(failure);
+    });
+    failuresBody.append(row);
+  }
+  setText("failure-count", state.tests.failures.length);
+  updateStats();
+  renderLegend();
+  state.dirty = true;
+}
+
+function renderTests() {
+  const last = state.tests.lastRun;
+  let text = "tests · ready";
+  let className = "testpill";
+  if (state.tests.running) {
+    text = "tests · running…";
+    className += " running";
+  } else if (last) {
+    const totals = last.totals || {};
+    const failing = (totals.failed || 0) + (totals.errors || 0);
+    if (failing > 0) {
+      text = `✗ ${fmt(failing)} failed`;
+      className += " fail";
+    } else {
+      text = `✓ ${fmt(totals.passed || 0)} passed`;
+      className += " pass";
+    }
+  } else if (!state.tests.adapter) {
+    text = "no runner";
+    className += " none";
+  }
+  testPill.textContent = text;
+  testPill.className = className;
+  testRun.disabled = state.tests.running;
+  testAuto.classList.toggle("on", state.tests.autoRun);
+  testAuto.setAttribute("aria-pressed", String(state.tests.autoRun));
+  updateStats();
+}
+
+async function loadFailures(runId) {
+  const query = runId ? `?run_id=${encodeURIComponent(runId)}` : "";
+  try {
+    const response = await fetch(`api/tests/results${query}`);
+    if (!response.ok) return;
+    const failures = await response.json();
+    state.tests.failures = Array.isArray(failures) ? failures : [];
+    state.tests.failuresRun = runId || null;
+    if (
+      !state.tests.selected ||
+      !state.tests.failures.includes(state.tests.selected)
+    ) {
+      state.tests.selected = state.tests.failures.length > 0 ? state.tests.failures[0] : null;
+    }
+    renderFailures();
+    renderTests();
+  } catch (error) {
+    console.error("test results request failed", error);
+  }
+}
+
+function applyStatus(status) {
+  state.tests.running = Boolean(status.running);
+  state.tests.adapter = status.adapter || null;
+  state.tests.autoRun = Boolean(status.auto_run);
+  state.tests.lastRun = status.last_run || null;
+  renderTests();
+  if (state.tests.running) scheduleTestPoll();
+  if (state.tests.lastRun && state.tests.failuresRun !== state.tests.lastRun.run_id) {
+    loadFailures(state.tests.lastRun.run_id);
+  }
+}
+
+let testPoll = null;
+
+function scheduleTestPoll() {
+  if (testPoll !== null) return;
+  testPoll = window.setInterval(async () => {
+    await refreshStatus();
+    if (!state.tests.running) {
+      window.clearInterval(testPoll);
+      testPoll = null;
+    }
+  }, 1000);
+}
+
+async function refreshStatus() {
+  try {
+    const response = await fetch("api/tests/status");
+    if (!response.ok) return;
+    applyStatus(await response.json());
+  } catch (error) {
+    console.error("test status request failed", error);
+  }
+}
+
+async function loadTests() {
+  await refreshStatus();
+  if (!state.tests.lastRun) renderFailures();
+}
+
+async function runTests() {
+  if (state.tests.running) return;
+  try {
+    const response = await fetch("api/tests/run", { method: "POST" });
+    if (response.status === 202) {
+      state.tests.running = true;
+      state.tests.failures = [];
+      state.tests.failuresRun = null;
+      state.tests.selected = null;
+      renderTests();
+      renderFailures();
+      scheduleTestPoll();
+      return;
+    }
+    if (response.status === 400) {
+      state.tests.adapter = null;
+      renderTests();
+      return;
+    }
+    if (response.status === 409) {
+      state.tests.running = true;
+      renderTests();
+      scheduleTestPoll();
+    }
+  } catch (error) {
+    console.error("test run request failed", error);
+  }
+}
+
+async function toggleAuto() {
+  const next = !state.tests.autoRun;
+  try {
+    const response = await fetch("api/tests/config", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ auto_run: next }),
+    });
+    if (response.ok) applyStatus(await response.json());
+  } catch (error) {
+    console.error("test config request failed", error);
+  }
+}
+
+async function openFailure(failure) {
+  const path = failure.failure_path || [];
+  const target = path.length > 0 ? path[path.length - 1] : failure.test_id;
+  const filePath = state.nodePaths.get(target) || String(target).split("::")[0];
+  if (state.level === "symbols" && state.scope === filePath) {
+    openDetail(target);
+    return;
+  }
+  state.pendingSelect = target;
+  await navigate("symbols", filePath, true);
+}
+
+// ---------------------------------------------------------------------------
 // live signals
 // ---------------------------------------------------------------------------
 
@@ -895,6 +1198,37 @@ function handleEvent(event) {
     updateStats();
     const changed = event.payload && event.payload.changed_files;
     if (Array.isArray(changed) && changed.length > 0) loadView(true);
+    return;
+  }
+  if (event.type === "test.run.started") {
+    state.tests.running = true;
+    state.tests.adapter = event.payload.adapter || state.tests.adapter;
+    state.tests.failures = [];
+    state.tests.failuresRun = null;
+    state.tests.selected = null;
+    renderTests();
+    renderFailures();
+    scheduleTestPoll();
+    return;
+  }
+  if (event.type === "test.result") {
+    const payload = event.payload || {};
+    state.tests.failures = state.tests.failures.filter(
+      (failure) => failure.test_id !== payload.test_id,
+    );
+    state.tests.failures.push(payload);
+    state.tests.failuresRun = payload.run_id || state.tests.failuresRun;
+    if (!state.tests.selected) state.tests.selected = payload;
+    renderFailures();
+    renderTests();
+    return;
+  }
+  if (event.type === "test.run.finished") {
+    state.tests.running = false;
+    state.tests.lastRun = event.payload || null;
+    renderTests();
+    const finishedRun = event.payload ? event.payload.run_id : null;
+    loadFailures(finishedRun);
     return;
   }
   if (event.type !== "node.changed") return;
@@ -1091,6 +1425,19 @@ document.getElementById("feed-toggle").addEventListener("click", () => {
   document.getElementById("feed-toggle").setAttribute("aria-expanded", String(!collapsed));
 });
 
+document.getElementById("failures-toggle").addEventListener("click", () => {
+  const collapsed = failuresBody.classList.toggle("collapsed");
+  document.getElementById("failures-toggle").setAttribute("aria-expanded", String(!collapsed));
+});
+
+testRun.addEventListener("click", () => {
+  runTests();
+});
+
+testAuto.addEventListener("click", () => {
+  toggleAuto();
+});
+
 document.getElementById("zoom-in").addEventListener("click", () => {
   zoomAround(width / 2, height / 2, 1.25);
 });
@@ -1113,8 +1460,11 @@ function frame() {
   const now = Date.now();
   const pulsing = hasActivePulse(now);
   const tinting = hasActiveTint(now);
-  if (state.dirty || pulsing || (tinting && now - state.lastTintDraw > 400)) {
+  const failing = state.tests.failures.length > 0;
+  const failureFrame = failing && now - state.lastFailureDraw > 33;
+  if (state.dirty || pulsing || failureFrame || (tinting && now - state.lastTintDraw > 400)) {
     state.dirty = false;
+    if (failureFrame) state.lastFailureDraw = now;
     state.lastTintDraw = now;
     draw(now);
   }
@@ -1134,6 +1484,7 @@ async function init() {
   await loadView(false);
   connect();
   await loadFeed();
+  await loadTests();
 }
 
 init();

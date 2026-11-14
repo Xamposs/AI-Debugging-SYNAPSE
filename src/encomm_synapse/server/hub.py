@@ -13,7 +13,6 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -27,10 +26,11 @@ from encomm_synapse.live import LiveIndexer
 from encomm_synapse.paths import db_path
 from encomm_synapse.projects import Project, ProjectRegistry
 from encomm_synapse.server.app import WEB_DIR, create_app
+from encomm_synapse.server.security import UNSAFE_METHODS, origin_refused
+from encomm_synapse.server.tests import TestService
 from encomm_synapse.store import Store
 
 DEFAULT_HOSTS = ["127.0.0.1", "localhost"]
-UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 CHANGED_WINDOW = timedelta(hours=1)
 CHANGED_LOOKBACK = 5000
 
@@ -92,6 +92,7 @@ def create_hub_app(
     hosts = list(allowed_hosts) if allowed_hosts is not None else list(DEFAULT_HOSTS)
     registry = ProjectRegistry(config_dir)
     runtimes: dict[str, _Runtime] = {}
+    services: dict[str, TestService] = {}
     mounted: set[str] = set()
     threads: list[threading.Thread] = []
     lock = threading.Lock()
@@ -99,8 +100,9 @@ def create_hub_app(
     def _mount(project: Project) -> None:
         if project.id in mounted:
             return
-        project_app = create_app(Path(project.path), config_dir / project.id)
+        project_app = create_app(Path(project.path), config_dir / project.id, allowed_hosts=hosts)
         app.mount(f"/p/{project.id}", project_app)
+        services[project.id] = project_app.state.test_service
         mounted.add(project.id)
 
     def _runtime_for(project: Project) -> _Runtime:
@@ -117,6 +119,9 @@ def create_hub_app(
             if not _is_directory(Path(runtime.project.path)):
                 return
             live = LiveIndexer(Path(runtime.project.path), runtime.state_dir)
+            service = services.get(runtime.project.id)
+            if service is not None:
+                live.on_changes = lambda _changes: service.notify_change()
             runtime.live = live
             live.start()
 
@@ -197,7 +202,8 @@ def create_hub_app(
     ) -> Response:
         if request.method in UNSAFE_METHODS:
             origin = request.headers.get("origin")
-            if origin is not None and urlsplit(origin).hostname not in hosts:
+            host = request.headers.get("host")
+            if origin_refused(origin, host, hosts):
                 return JSONResponse({"detail": "origin not allowed"}, status_code=403)
         return await call_next(request)
 
@@ -279,6 +285,9 @@ def create_hub_app(
             live, runtime.live = runtime.live, None
             if live is not None:
                 live.stop()
+        service = services.pop(project_id, None)
+        if service is not None:
+            service.stop()
         return {"id": project_id, "removed": True}
 
     @app.get("/api/fs/roots")
