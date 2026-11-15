@@ -12,9 +12,10 @@ from pathlib import Path, PurePosixPath
 import tree_sitter as ts
 
 from encomm_synapse.graph import languages
+from encomm_synapse.graph.python_resolve import resolve_references
 from encomm_synapse.model import Edge, EdgeKind, IndexSummary, Node, NodeChange, NodeKind
 from encomm_synapse.paths import db_path
-from encomm_synapse.store import FileRecord, RefRecord, Store
+from encomm_synapse.store import FileRecord, ImportRecord, RefRecord, Store
 
 SKIP_DIRS = frozenset(
     {
@@ -130,7 +131,7 @@ def _innermost(definitions: list[_Definition], byte: int) -> _Definition | None:
 
 def _analyze(
     rel: str, lang: str, data: bytes, plan: languages.LanguagePlan
-) -> tuple[list[Node], list[Edge], list[RefRecord], dict[str, str]]:
+) -> tuple[list[Node], list[Edge], list[RefRecord], dict[str, str], list[ImportRecord]]:
     """Parse one file into its nodes, edges, raw references and body hashes."""
     tree = plan.parser.parse(data)
     root = tree.root_node
@@ -249,49 +250,43 @@ def _analyze(
                 if ref_key in refs:
                     continue
                 source = _innermost(definitions, name_node.start_byte)
+                receiver: str | None = None
+                if lang == "python" and capture == "reference.call":
+                    call = captures[capture][0]
+                    function = call.child_by_field_name("function")
+                    if function is not None and function.type == "attribute":
+                        obj = function.child_by_field_name("object")
+                        receiver = (
+                            _node_text(obj)
+                            if obj is not None and obj.type == "identifier"
+                            else "<expr>"
+                        )
                 refs[ref_key] = RefRecord(
                     path=rel,
                     src_id=source.id if source is not None else rel,
                     name=name,
                     edge_kind=edge_kind,
                     start_byte=name_node.start_byte,
+                    receiver=receiver,
                 )
 
-    return nodes, edges, list(refs.values()), hashes
-
-
-def _resolve(store: Store) -> int:
-    """Recompute all calls/references edges from stored refs; return unresolved count."""
-    by_file: dict[tuple[str, str], list[str]] = {}
-    by_name: dict[str, list[str]] = {}
-    for node in store.nodes():
-        if node.kind in RESOLVABLE_KINDS:
-            by_file.setdefault((node.path, node.name), []).append(node.id)
-            by_name.setdefault(node.name, []).append(node.id)
-
-    store.clear_call_edges()
-    resolved: list[Edge] = []
-    unresolved = 0
-    for ref in store.refs():
-        same_file = by_file.get((ref.path, ref.name), [])
-        if len(same_file) == 1:
-            resolved.append(
-                Edge(src=ref.src_id, dst=same_file[0], kind=ref.edge_kind, confidence=0.9)
-            )
-            continue
-        if len(same_file) >= 2:
-            unresolved += 1
-            continue
-        global_matches = by_name.get(ref.name, [])
-        if len(global_matches) == 1:
-            resolved.append(
-                Edge(src=ref.src_id, dst=global_matches[0], kind=ref.edge_kind, confidence=0.6)
-            )
-        else:
-            unresolved += 1
-    store.add_edges(resolved)
-    store.commit()
-    return unresolved
+    imports: list[ImportRecord] = []
+    if plan.import_query is not None:
+        for _pattern, captures in ts.QueryCursor(plan.import_query).matches(root):
+            if "import.module" in captures:
+                module = _node_text(captures["import.module"][0])
+                alias_node = captures.get("import.alias")
+                alias = _node_text(alias_node[0]) if alias_node else module.split(".")[0]
+                imports.append(
+                    ImportRecord(rel, alias, "module", module if alias_node else alias, None)
+                )
+            else:
+                module = _node_text(captures["from.module"][0])
+                name = _node_text(captures["from.name"][0])
+                alias_node = captures.get("from.alias")
+                alias = _node_text(alias_node[0]) if alias_node else name
+                imports.append(ImportRecord(rel, alias, "from", module, name))
+    return nodes, edges, list(refs.values()), hashes, imports
 
 
 def _group_by_path(nodes: list[Node], paths: set[str]) -> dict[str, list[Node]]:
@@ -419,7 +414,7 @@ class Indexer:
                 if record is not None and record.sha256 == digest:
                     continue
 
-                nodes, contains, refs, hashes = _analyze(rel, lang, data, plan)
+                nodes, contains, refs, hashes, imports = _analyze(rel, lang, data, plan)
                 snapshot()
                 store.replace_file(
                     FileRecord(
@@ -433,6 +428,7 @@ class Indexer:
                     contains,
                     refs,
                     hashes,
+                    imports,
                 )
                 reparsed_files += 1
                 changed.add(rel)
@@ -455,7 +451,7 @@ class Indexer:
                     store.node_hashes(),
                 )
 
-            unresolved_refs = _resolve(store)
+            unresolved_refs, builtin_refs, external_refs = resolve_references(store)
             summary = IndexSummary(
                 files=store.count_files(),
                 nodes=store.count_nodes(),
@@ -466,6 +462,8 @@ class Indexer:
                 skipped_files=skipped_files,
                 missing_grammars=registry.missing_grammars,
                 unresolved_refs=unresolved_refs,
+                builtin_refs=builtin_refs,
+                external_refs=external_refs,
                 duration_ms=int((time.perf_counter() - started) * 1000),
             )
             payload: dict[str, object] = summary.model_dump()

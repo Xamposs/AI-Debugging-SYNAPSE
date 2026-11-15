@@ -725,6 +725,7 @@ function updateStats() {
   setText("stat-symbols", fmt(Math.max(0, (summary.nodes || 0) - (summary.files || 0))));
   setText("stat-edges", fmt(summary.edges || 0));
   setText("stat-unresolved", fmt(summary.unresolved_refs || 0));
+  document.getElementById("stat-unresolved").parentElement.title = `${fmt(summary.builtin_refs || 0)} builtin refs · ${fmt(summary.external_refs || 0)} external refs`;
   const cutoff = Date.now() - TINT_MS;
   state.changeTimes = state.changeTimes.filter((stamp) => stamp >= cutoff);
   setText("stat-changed", fmt(state.changeTimes.length));

@@ -14,7 +14,7 @@ from typing import Any, Self, cast
 
 from encomm_synapse.model import Edge, EdgeKind, Event, Node, NodeKind
 
-SCHEMA_VERSION = "4"
+SCHEMA_VERSION = "5"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -49,11 +49,23 @@ CREATE TABLE IF NOT EXISTS refs (
     src_id TEXT NOT NULL,
     name TEXT NOT NULL,
     edge_kind TEXT NOT NULL,
-    start_byte INTEGER NOT NULL
+    start_byte INTEGER NOT NULL,
+    receiver TEXT
 );
 
 CREATE INDEX IF NOT EXISTS refs_path ON refs(path);
 CREATE INDEX IF NOT EXISTS refs_name ON refs(name);
+
+CREATE TABLE IF NOT EXISTS imports (
+    path TEXT NOT NULL,
+    alias TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    form TEXT NOT NULL,
+    module_spec TEXT NOT NULL,
+    module_file TEXT,
+    name TEXT,
+    PRIMARY KEY (path, alias)
+);
 
 CREATE TABLE IF NOT EXISTS node_hashes (
     id TEXT PRIMARY KEY,
@@ -113,6 +125,18 @@ class RefRecord:
     name: str
     edge_kind: EdgeKind
     start_byte: int
+    receiver: str | None = None
+
+
+@dataclass(frozen=True)
+class ImportRecord:
+    """One Python binding and the module spelling used to resolve it."""
+
+    path: str
+    alias: str
+    form: str
+    module_spec: str
+    name: str | None
 
 
 class Store:
@@ -251,7 +275,9 @@ class Store:
         ]
 
     def refs(self) -> list[RefRecord]:
-        rows = self._db().execute("SELECT path, src_id, name, edge_kind, start_byte FROM refs")
+        rows = self._db().execute(
+            "SELECT path, src_id, name, edge_kind, start_byte, receiver FROM refs"
+        )
         return [
             RefRecord(
                 path=row["path"],
@@ -259,9 +285,25 @@ class Store:
                 name=row["name"],
                 edge_kind=cast(EdgeKind, row["edge_kind"]),
                 start_byte=row["start_byte"],
+                receiver=row["receiver"],
             )
             for row in rows
         ]
+
+    def imports(self) -> list[ImportRecord]:
+        """Return persisted Python import bindings."""
+        rows = self._db().execute("SELECT path, alias, form, module_spec, name FROM imports")
+        return [
+            ImportRecord(row["path"], row["alias"], row["form"], row["module_spec"], row["name"])
+            for row in rows
+        ]
+
+    def set_import_resolutions(self, rows: Iterable[tuple[str, str | None, str, str]]) -> None:
+        """Refresh binding kinds and module files as the indexed module set changes."""
+        self._db().executemany(
+            "UPDATE imports SET kind = ?, module_file = ? WHERE path = ? AND alias = ?",
+            rows,
+        )
 
     def count_files(self) -> int:
         row = self._db().execute("SELECT COUNT(*) FROM files").fetchone()
@@ -290,6 +332,7 @@ class Store:
         contains: Sequence[Edge],
         refs: Sequence[RefRecord],
         hashes: dict[str, str],
+        imports: Sequence[ImportRecord] = (),
     ) -> None:
         """Replace the stored graph contribution of one file."""
         conn = self._db()
@@ -327,8 +370,27 @@ class Store:
             list(hashes.items()),
         )
         conn.executemany(
-            "INSERT INTO refs (path, src_id, name, edge_kind, start_byte) VALUES (?, ?, ?, ?, ?)",
-            [(ref.path, ref.src_id, ref.name, ref.edge_kind, ref.start_byte) for ref in refs],
+            "INSERT INTO refs (path, src_id, name, edge_kind, start_byte, receiver)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                (ref.path, ref.src_id, ref.name, ref.edge_kind, ref.start_byte, ref.receiver)
+                for ref in refs
+            ],
+        )
+        conn.executemany(
+            "INSERT OR REPLACE INTO imports (path, alias, kind, form, module_spec, name)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    item.path,
+                    item.alias,
+                    "module" if item.form == "module" else "symbol",
+                    item.form,
+                    item.module_spec,
+                    item.name,
+                )
+                for item in imports
+            ],
         )
         conn.commit()
 
@@ -365,6 +427,7 @@ class Store:
         )
         conn.execute("DELETE FROM nodes WHERE path = ?", (path,))
         conn.execute("DELETE FROM refs WHERE path = ?", (path,))
+        conn.execute("DELETE FROM imports WHERE path = ?", (path,))
 
     # -- event log -------------------------------------------------------
 

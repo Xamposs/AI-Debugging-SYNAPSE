@@ -72,4 +72,6 @@ class IndexSummary(BaseModel):
     skipped_files: int
     missing_grammars: list[str]
     unresolved_refs: int
+    builtin_refs: int = 0
+    external_refs: int = 0
     duration_ms: int

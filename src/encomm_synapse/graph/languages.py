@@ -12,6 +12,15 @@ from encomm_synapse.model import EdgeKind, NodeKind
 INHERITS: dict[str, list[str]] = {"typescript": ["javascript"], "tsx": ["javascript"]}
 SUPPLEMENTARY: dict[str, str] = {}
 
+PYTHON_IMPORTS = """
+(import_statement name: (dotted_name) @import.module)
+(import_statement name: (aliased_import
+  name: (dotted_name) @import.module alias: (identifier) @import.alias))
+(import_from_statement module_name: (_) @from.module name: (dotted_name) @from.name)
+(import_from_statement module_name: (_) @from.module name: (aliased_import
+  name: (dotted_name) @from.name alias: (identifier) @from.alias))
+"""
+
 MAX_FILE_BYTES = 1_000_000
 
 # Insertion order is the collision priority: earlier kinds win (§3.3).
@@ -63,6 +72,7 @@ class LanguagePlan:
     lang: str
     query: ts.Query
     parser: ts.Parser
+    import_query: ts.Query | None = None
 
 
 class LanguageRegistry:
@@ -94,9 +104,12 @@ class LanguageRegistry:
         try:
             query = ts.Query(tslp.get_language(lang), text)
             parser = tslp.get_parser(lang)
+            import_query = (
+                ts.Query(tslp.get_language(lang), PYTHON_IMPORTS) if lang == "python" else None
+            )
         except Exception:  # unsupported language: never crash the run
             self._plans[lang] = None
             return None
-        plan = LanguagePlan(lang=lang, query=query, parser=parser)
+        plan = LanguagePlan(lang=lang, query=query, parser=parser, import_query=import_query)
         self._plans[lang] = plan
         return plan
