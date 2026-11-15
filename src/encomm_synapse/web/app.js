@@ -722,7 +722,7 @@ async function loadFeed() {
 function updateStats() {
   const summary = state.summary || {};
   setText("stat-files", fmt(summary.files || 0));
-  setText("stat-symbols", fmt(summary.nodes || 0));
+  setText("stat-symbols", fmt(Math.max(0, (summary.nodes || 0) - (summary.files || 0))));
   setText("stat-edges", fmt(summary.edges || 0));
   setText("stat-unresolved", fmt(summary.unresolved_refs || 0));
   const cutoff = Date.now() - TINT_MS;
@@ -745,7 +745,7 @@ function renderBoards() {
   nav.replaceChildren();
   const summary = state.summary || {};
   const boards = [
-    { scope: "", label: "ALL", files: summary.files || 0, symbols: summary.nodes || 0 },
+    { scope: "", label: "ALL", files: summary.files || 0, symbols: Math.max(0, (summary.nodes || 0) - (summary.files || 0)) },
     ...state.boards,
   ];
   for (const board of boards) {
@@ -1144,31 +1144,20 @@ function renderFailures() {
 
 function renderTests() {
   const last = state.tests.lastRun;
-  let text = "tests · ready";
+  const failing = state.tests.failures.length;
+  let text = failing ? `✗ ${fmt(failing)} failing` : "✓ all known passing";
+  let lastText = "";
   let className = "testpill";
-  if (state.tests.running) {
-    if (state.tests.selection && state.tests.selection.length > 0) {
-      text = `auto · ${fmt(state.tests.selection.length)} tests`;
-    } else {
-      text = "tests · running…";
-    }
-    className += " running";
-  } else if (last) {
+  className += failing ? " fail" : " pass";
+  if (last) {
     const totals = last.totals || {};
-    const failing = (totals.failed || 0) + (totals.errors || 0);
-    if (failing > 0) {
-      text = `✗ ${fmt(failing)} failed`;
-      className += " fail";
-    } else {
-      text = `✓ ${fmt(totals.passed || 0)} passed`;
-      className += " pass";
-    }
-  } else if (!state.tests.adapter) {
-    text = "no runner";
-    className += " none";
+    const failed = (totals.failed || 0) + (totals.errors || 0);
+    lastText = `last: ${last.trigger || "manual"} · ${failed ? `${fmt(failed)} failed` : `${fmt(totals.passed || 0)} passed`}`;
   }
+  if (state.tests.running) lastText = "tests · running…";
   testPill.textContent = text;
   testPill.className = className;
+  setText("test-last", lastText);
   testRun.disabled = state.tests.running;
   testMap.disabled = state.tests.running;
   testAuto.classList.toggle("on", state.tests.autoRun);
@@ -1177,24 +1166,18 @@ function renderTests() {
   updateStats();
 }
 
-async function loadFailures(runId) {
-  const query = runId ? `?run_id=${encodeURIComponent(runId)}` : "";
+async function loadFailures() {
   try {
-    const response = await fetch(`api/tests/results${query}`);
+    const response = await fetch("api/tests/failures");
     if (!response.ok) return;
     const failures = await response.json();
     state.tests.failures = Array.isArray(failures) ? failures : [];
-    state.tests.failuresRun = runId || null;
-    if (
-      !state.tests.selected ||
-      !state.tests.failures.includes(state.tests.selected)
-    ) {
-      state.tests.selected = state.tests.failures.length > 0 ? state.tests.failures[0] : null;
-    }
+    const selectedId = state.tests.selected && state.tests.selected.test_id;
+    state.tests.selected = state.tests.failures.find((failure) => failure.test_id === selectedId) || state.tests.failures[0] || null;
     renderFailures();
     renderTests();
   } catch (error) {
-    console.error("test results request failed", error);
+    console.error("test failures request failed", error);
   }
 }
 
@@ -1208,9 +1191,7 @@ function applyStatus(status) {
   state.tests.coverageNodes = Number(status.coverage_nodes) || 0;
   renderTests();
   if (state.tests.running) scheduleTestPoll();
-  if (state.tests.lastRun && state.tests.failuresRun !== state.tests.lastRun.run_id) {
-    loadFailures(state.tests.lastRun.run_id);
-  }
+  loadFailures();
 }
 
 let testPoll = null;
@@ -1239,7 +1220,6 @@ async function refreshStatus() {
 async function loadTests() {
   await refreshStatus();
   await loadSuspects();
-  if (!state.tests.lastRun) renderFailures();
 }
 
 async function startRun(trigger) {
@@ -1250,11 +1230,7 @@ async function startRun(trigger) {
     if (response.status === 202) {
       state.tests.running = true;
       state.tests.selection = null;
-      state.tests.failures = [];
-      state.tests.failuresRun = null;
-      state.tests.selected = null;
       renderTests();
-      renderFailures();
       scheduleTestPoll();
       return;
     }
@@ -1325,29 +1301,17 @@ function handleEvent(event) {
     updateStats();
     const changed = event.payload && event.payload.changed_files;
     if (Array.isArray(changed) && changed.length > 0) loadView(true);
+    loadFailures();
     return;
   }
   if (event.type === "test.run.started") {
     state.tests.running = true;
     state.tests.adapter = event.payload.adapter || state.tests.adapter;
-    state.tests.failures = [];
-    state.tests.failuresRun = null;
-    state.tests.selected = null;
     renderTests();
-    renderFailures();
     scheduleTestPoll();
     return;
   }
   if (event.type === "test.result") {
-    const payload = event.payload || {};
-    state.tests.failures = state.tests.failures.filter(
-      (failure) => failure.test_id !== payload.test_id,
-    );
-    state.tests.failures.push(payload);
-    state.tests.failuresRun = payload.run_id || state.tests.failuresRun;
-    if (!state.tests.selected) state.tests.selected = payload;
-    renderFailures();
-    renderTests();
     return;
   }
   if (event.type === "test.run.finished") {
@@ -1355,8 +1319,7 @@ function handleEvent(event) {
     state.tests.selection = null;
     state.tests.lastRun = event.payload || null;
     renderTests();
-    const finishedRun = event.payload ? event.payload.run_id : null;
-    loadFailures(finishedRun);
+    loadFailures();
     return;
   }
   if (event.type === "suspicion.updated") {

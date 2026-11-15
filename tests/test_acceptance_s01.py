@@ -37,7 +37,7 @@ PY_EDGES: EdgeSet = {
     ("pkg/service.py", "pkg/service.py::run", "contains", 1.0),
     ("pkg/service.py", "pkg/service.py::total", "contains", 1.0),
     ("pkg/service.py::run", "pkg/service.py::total", "calls", 0.9),
-    ("pkg/service.py::run", "pkg/store.py::Store", "calls", 0.6),
+    ("pkg/service.py::run", "pkg/store.py::Store", "calls", 0.95),
     ("pkg/service.py::run", "pkg/store.py::Store.put", "calls", 0.6),
     ("pkg/service.py::total", "pkg/store.py::Store.get", "calls", 0.6),
     ("pkg/store.py", "pkg/store.py::Store", "contains", 1.0),
@@ -47,7 +47,7 @@ PY_EDGES: EdgeSet = {
     ("pkg/store.py::Store", "pkg/store.py::Store.put", "contains", 1.0),
     ("pkg/store.py::Store.put", "pkg/store.py::normalize", "calls", 0.9),
     ("tests/test_service.py", "tests/test_service.py::test_run", "contains", 1.0),
-    ("tests/test_service.py::test_run", "pkg/service.py::run", "calls", 0.6),
+    ("tests/test_service.py::test_run", "pkg/service.py::run", "calls", 0.95),
 }
 
 TS_NODES: NodeMap = {
@@ -103,7 +103,7 @@ def test_python_graph_is_exact(tmp_path: Path) -> None:
     assert summary.removed_files == 0
     assert summary.skipped_files == 0
     assert summary.missing_grammars == []
-    assert summary.unresolved_refs == 4
+    assert summary.unresolved_refs == 1
     nodes, edges = _graph(state)
     assert nodes == PY_NODES
     assert edges == PY_EDGES

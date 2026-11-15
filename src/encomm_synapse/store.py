@@ -14,7 +14,7 @@ from typing import Any, Self, cast
 
 from encomm_synapse.model import Edge, EdgeKind, Event, Node, NodeKind
 
-SCHEMA_VERSION = "3"
+SCHEMA_VERSION = "4"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -87,7 +87,8 @@ CREATE TABLE IF NOT EXISTS test_status (
     test_id TEXT PRIMARY KEY,
     status TEXT NOT NULL,
     run_id TEXT NOT NULL,
-    finished_at TEXT NOT NULL
+    finished_at TEXT NOT NULL,
+    detail TEXT
 );
 """
 
@@ -455,13 +456,14 @@ class Store:
         )
         return int(row[0]), int(row[1])
 
-    def set_test_statuses(self, rows: Iterable[tuple[str, str, str, str]]) -> None:
-        """Upsert ``(test_id, status, run_id, finished_at)`` rows in one transaction."""
+    def set_test_statuses(self, rows: Iterable[tuple[str, str, str, str, str | None]]) -> None:
+        """Upsert ``(test_id, status, run_id, finished_at, detail)`` rows in one transaction."""
         self._db().executemany(
-            "INSERT INTO test_status (test_id, status, run_id, finished_at)"
-            " VALUES (?, ?, ?, ?)"
+            "INSERT INTO test_status (test_id, status, run_id, finished_at, detail)"
+            " VALUES (?, ?, ?, ?, ?)"
             " ON CONFLICT(test_id) DO UPDATE SET status = excluded.status,"
-            " run_id = excluded.run_id, finished_at = excluded.finished_at",
+            " run_id = excluded.run_id, finished_at = excluded.finished_at,"
+            " detail = excluded.detail",
             list(rows),
         )
         self._db().commit()
@@ -470,3 +472,10 @@ class Store:
         """Return test id -> latest status."""
         rows = self._db().execute("SELECT test_id, status FROM test_status")
         return {row["test_id"]: row["status"] for row in rows}
+
+    def test_details(self) -> dict[str, str]:
+        """Return test id -> stored ``test.result`` payload as JSON, for tests that have one."""
+        rows = self._db().execute(
+            "SELECT test_id, detail FROM test_status WHERE detail IS NOT NULL"
+        )
+        return {row["test_id"]: str(row["detail"]) for row in rows}

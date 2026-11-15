@@ -7,10 +7,12 @@ import json
 import os
 import re
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
 import uuid
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -35,9 +37,102 @@ ZERO_TOTALS = {"tests": 0, "passed": 0, "failed": 0, "errors": 0, "skipped": 0}
 PLUGIN_NAME = "synapse_trace.py"
 SELECTION_LIMIT = 20_000
 TRACING_VERSION = (3, 12)
+LOCK_NAME = "tests.lock"
+LOCK_STALE_MARGIN_S = 60.0
+RUN_BUSY = "a test run is already active for this project"
 
 DrivePattern = re.compile(r"^[A-Za-z]:/")
 _TRACING_SUPPORT: dict[str, bool] = {}
+
+
+class RunBusyError(RuntimeError):
+    """Another process is already running the tests of this project."""
+
+
+def lock_path(state_dir: Path) -> Path:
+    """Return the cross-process run lock file of ``state_dir``."""
+    return state_dir / LOCK_NAME
+
+
+def _lock_is_fresh(path: Path, timeout_s: float) -> bool:
+    """Return True when ``path`` exists and is younger than the stale limit."""
+    try:
+        age_s = time.time() - path.stat().st_mtime
+    except OSError:
+        return False
+    return age_s < timeout_s + LOCK_STALE_MARGIN_S
+
+
+def run_lock_held(state_dir: Path, timeout_s: float) -> bool:
+    """Return True when a fresh run lock says another run is active for this project."""
+    return _lock_is_fresh(lock_path(state_dir), timeout_s)
+
+
+class RunLock:
+    """Serialises test runs across processes through ``state_dir / tests.lock``.
+
+    The lock is created exclusively, carries the ``pid``, ``run_id`` and start time of
+    its owner, and is replaced when it is older than ``timeout_s + 60`` seconds. The
+    ``pid`` is recorded for humans only: probing it would kill the other process on
+    Windows.
+    """
+
+    def __init__(self, state_dir: Path, run_id: str, timeout_s: float) -> None:
+        self.path = lock_path(state_dir)
+        self.run_id = run_id
+        self.timeout_s = timeout_s
+
+    @contextlib.contextmanager
+    def _serialize(self) -> Iterator[None]:
+        """Serialize lock-file changes with a crash-released SQLite write transaction."""
+        connection = sqlite3.connect(self.path.with_name("tests-lock.db"), timeout=30)
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            yield
+            connection.commit()
+        finally:
+            connection.close()
+
+    def acquire(self) -> None:
+        """Create the lock file, replace a stale one, or raise ``RunBusyError``."""
+        payload = json.dumps(
+            {
+                "pid": os.getpid(),
+                "run_id": self.run_id,
+                "started_at": datetime.now(UTC).isoformat(),
+            }
+        )
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self._serialize():
+            try:
+                handle = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except FileExistsError:
+                if _lock_is_fresh(self.path, self.timeout_s):
+                    raise RunBusyError(RUN_BUSY) from None
+                with contextlib.suppress(FileNotFoundError):
+                    self.path.unlink()
+                try:
+                    handle = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                except FileExistsError:
+                    raise RunBusyError(RUN_BUSY) from None
+            try:
+                with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as stream:
+                    stream.write(payload)
+                    stream.flush()
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    self.path.unlink()
+                raise
+
+    def release(self) -> None:
+        """Remove our lock, but not a newer lock that replaced an expired one."""
+        with self._serialize():
+            try:
+                payload = json.loads(self.path.read_text(encoding="utf-8"))
+                if payload.get("pid") == os.getpid() and payload.get("run_id") == self.run_id:
+                    self.path.unlink()
+            except (OSError, ValueError, AttributeError):
+                pass
 
 
 @dataclass(frozen=True)
@@ -206,8 +301,15 @@ def _hit_node(nodes: list[Node], line: int) -> str | None:
     return _decorator_node(nodes, line)
 
 
-def _ingest(root: Path, state_dir: Path, trace: Path, cases: list[CaseResult], run_id: str) -> None:
-    """Write coverage rows from ``trace`` and statuses from ``cases``."""
+def _ingest(
+    root: Path,
+    state_dir: Path,
+    trace: Path,
+    cases: list[CaseResult],
+    run_id: str,
+    details: dict[str, str],
+) -> None:
+    """Write coverage rows and the statuses (with their failure detail) of ``cases``."""
     with Store(db_path(state_dir)) as store:
         nodes = store.nodes()
         file_paths = {node.path for node in nodes if node.kind == "file"}
@@ -246,10 +348,10 @@ def _ingest(root: Path, state_dir: Path, trace: Path, cases: list[CaseResult], r
             store.replace_coverage(coverage)
 
         finished_at = datetime.now(UTC).isoformat()
-        statuses: list[tuple[str, str, str, str]] = []
+        statuses: list[tuple[str, str, str, str, str | None]] = []
         for case in cases:
             test_id, _own_node = resolve_test_id(case.classname, case.name, file_paths, node_ids)
-            statuses.append((test_id, case.status, run_id, finished_at))
+            statuses.append((test_id, case.status, run_id, finished_at, details.get(test_id)))
         if statuses:
             store.set_test_statuses(statuses)
 
@@ -314,23 +416,53 @@ class TestRunner:
         run_id: str | None = None,
         selection: list[str] | None = None,
     ) -> RunSummary:
-        """Run the tests once and append the corresponding events."""
-        identifier = run_id or uuid.uuid4().hex[:16]
-        started = time.perf_counter()
-        config = load_config(self.state_dir)
-        adapter = detect_adapter(self.root, config)
-        if adapter is None:
-            return RunSummary(
-                run_id=identifier,
-                adapter=None,
-                exit_code=None,
-                duration_ms=0,
-                totals=dict(ZERO_TOTALS),
-                failures=[],
-                error=NO_ADAPTER,
-            )
+        """Run the tests once and append the corresponding events.
 
+        Raises ``RunBusyError`` (without starting a process) when another process holds
+        the run lock of this project.
+        """
+        identifier = run_id or uuid.uuid4().hex[:16]
+        config = load_config(self.state_dir)
         self.state_dir.mkdir(parents=True, exist_ok=True)
+        lock = RunLock(self.state_dir, identifier, config.timeout_s)
+        lock.acquire()
+        try:
+            adapter = detect_adapter(self.root, config)
+            if adapter is None:
+                return RunSummary(
+                    run_id=identifier,
+                    adapter=None,
+                    exit_code=None,
+                    duration_ms=0,
+                    totals=dict(ZERO_TOTALS),
+                    failures=[],
+                    error=NO_ADAPTER,
+                )
+            if selection and adapter.name != "pytest":
+                return RunSummary(
+                    run_id=identifier,
+                    adapter=adapter.name,
+                    exit_code=None,
+                    duration_ms=0,
+                    totals=dict(ZERO_TOTALS),
+                    failures=[],
+                    error="selective test runs are only supported for pytest",
+                    selection=list(selection),
+                )
+            return self._run(identifier, trigger, selection, config, adapter)
+        finally:
+            lock.release()
+
+    def _run(
+        self,
+        identifier: str,
+        trigger: str,
+        selection: list[str] | None,
+        config: TestConfig,
+        adapter: Adapter,
+    ) -> RunSummary:
+        """Run the tests with the run lock held and append the corresponding events."""
+        started = time.perf_counter()
         junit = self.state_dir / f"junit-{identifier}.xml"
         log = self.state_dir / f"test-{identifier}.log"
         trace = self.state_dir / f"trace-{identifier}.json"
@@ -409,6 +541,7 @@ class TestRunner:
             error = "the test run produced no JUnit report"
 
         failures: list[dict[str, Any]] = []
+        details: dict[str, str] = {}
         if cases:
             with Store(db_path(self.state_dir)) as store:
                 nodes = store.nodes()
@@ -434,10 +567,11 @@ class TestRunner:
                     "failure_path": path,
                 }
                 failures.append(payload)
+                details[test_id] = json.dumps(payload)
                 self._append("test.result", payload)
 
         if cases or trace.is_file():
-            _ingest(self.root, self.state_dir, trace, cases, identifier)
+            _ingest(self.root, self.state_dir, trace, cases, identifier, details)
 
         summary = RunSummary(
             run_id=identifier,

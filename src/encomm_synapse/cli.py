@@ -78,6 +78,16 @@ def _build_parser() -> argparse.ArgumentParser:
     watch_parser.add_argument("path", help="repository root to observe")
     watch_parser.add_argument("--state-dir", default=None, help="override the state directory")
 
+    mcp_parser = commands.add_parser("mcp", help="serve this project to a coding agent over MCP")
+    mcp_parser.add_argument("path", nargs="?", default=None, help="repository root to observe")
+    mcp_parser.add_argument(
+        "--project",
+        default=None,
+        metavar="ID",
+        help="use a project registered in the hub instead of a path",
+    )
+    mcp_parser.add_argument("--state-dir", default=None, help="override the state directory")
+
     grammars_parser = commands.add_parser("grammars", help="manage tree-sitter grammars")
     grammars_commands = grammars_parser.add_subparsers(dest="grammars_command", required=True)
     grammars_commands.add_parser("list", help="list the grammars present locally")
@@ -137,6 +147,29 @@ def _watch(root: Path, state_dir: Path) -> int:
     return 0
 
 
+def _mcp(root: Path, state_dir: Path) -> int:
+    """Index incrementally, then serve the MCP protocol on stdin/stdout; logs go to stderr."""
+    from encomm_synapse.mcp_server import create_mcp_server
+
+    summary = Indexer(root, state_dir).index()
+    print(f"indexed {summary.files} files into {state_dir}", file=sys.stderr)
+    create_mcp_server(root, state_dir).run("stdio")
+    return 0
+
+
+def _registered_root(project_id: str) -> Path | None:
+    """Return the path of the registered project ``project_id``, or None."""
+    try:
+        project = ProjectRegistry(paths.default_config_dir()).get(project_id)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return None
+    if project is None:
+        print(f"error: unknown project: {project_id}", file=sys.stderr)
+        return None
+    return Path(project.path)
+
+
 def _hub(port: int, open_browser: bool) -> int:
     app = create_hub_app(paths.default_config_dir())
     if open_browser:
@@ -192,6 +225,18 @@ def main(argv: list[str] | None = None) -> int:
         if root is None:
             return 2
         return _watch(root, _state_dir(root, args.state_dir))
+
+    if args.command == "mcp":
+        if args.project is not None:
+            root = _registered_root(args.project)
+        elif args.path is not None:
+            root = _require_directory(args.path)
+        else:
+            print("error: give a path or --project <id>", file=sys.stderr)
+            return 2
+        if root is None:
+            return 2
+        return _mcp(root, _state_dir(root, args.state_dir))
 
     if args.command == "grammars":
         if args.grammars_command == "list":

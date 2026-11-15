@@ -6,7 +6,9 @@ import json
 import os
 import shutil
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -14,7 +16,7 @@ import pytest
 from encomm_synapse.model import Node
 from encomm_synapse.paths import db_path
 from encomm_synapse.runner.adapters import TestConfig, detect_adapter, load_config, save_config
-from encomm_synapse.runner.run import NO_ADAPTER, TestRunner
+from encomm_synapse.runner.run import NO_ADAPTER, RunBusyError, RunLock, TestRunner
 from encomm_synapse.store import FileRecord, Store
 
 
@@ -140,6 +142,17 @@ def test_a_run_without_junit_reports_an_error(tmp_path: Path) -> None:
     assert [path.name for path in root.iterdir()] == []
 
 
+def test_selection_is_not_silently_ignored_by_custom_runner(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    state = tmp_path / "state"
+    _config(state, [sys.executable, "-c", "raise SystemExit(42)"])
+    summary = TestRunner(root, state).run(selection=["test_example"])
+    assert summary.exit_code is None
+    assert summary.error == "selective test runs are only supported for pytest"
+    assert list(state.glob("test-*.log")) == []
+
+
 def test_a_timeout_stops_the_run_and_reports_an_error(tmp_path: Path) -> None:
     root = tmp_path / "repo"
     root.mkdir()
@@ -222,3 +235,55 @@ def test_test_identity_rules(tmp_path: Path) -> None:
     assert [failure["status"] for failure in summary.failures] == ["failed"] * 4
     assert all(failure["failure_path"] == [failure["test_id"]] for failure in summary.failures)
     assert summary.totals["failed"] == 4
+
+
+def test_run_lock_stale_busy_and_exception_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    state = tmp_path / "state"
+    _config(state, [sys.executable, "-c", "pass"])
+    lock = state / "tests.lock"
+    lock.write_text("old", encoding="utf-8")
+    old = time.time() - 1000
+    os.utime(lock, (old, old))
+    runner = TestRunner(root, state)
+    runner.run()
+    assert not lock.exists()
+    lock.write_text("held", encoding="utf-8")
+    with pytest.raises(RunBusyError):
+        runner.run()
+    lock.unlink()
+
+    def fail(*args: object, **kwargs: object) -> None:
+        assert lock.exists()
+        raise RuntimeError("deliberate")
+
+    monkeypatch.setattr(runner, "_run", fail)
+    with pytest.raises(RuntimeError, match="deliberate"):
+        runner.run()
+    assert not lock.exists()
+
+
+def test_competing_stale_lock_reclaims_have_one_winner(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    lock = state / "tests.lock"
+    lock.write_text("old", encoding="utf-8")
+    old = time.time() - 1000
+    os.utime(lock, (old, old))
+    barrier = threading.Barrier(2)
+
+    def acquire(run_id: str) -> bool:
+        contender = RunLock(state, run_id, 30)
+        barrier.wait(timeout=10)
+        try:
+            contender.acquire()
+        except RunBusyError:
+            return False
+        return True
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(acquire, ["one", "two"]))
+    assert sorted(outcomes) == [False, True]

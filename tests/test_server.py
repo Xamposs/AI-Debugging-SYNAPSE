@@ -17,6 +17,7 @@ from encomm_synapse.graph.indexer import Indexer
 from encomm_synapse.live import LiveIndexer
 from encomm_synapse.model import NodeChange
 from encomm_synapse.paths import db_path
+from encomm_synapse.runner.run import TestRunner
 from encomm_synapse.server.app import create_app
 from encomm_synapse.store import Store
 
@@ -223,3 +224,20 @@ def test_auto_run_after_change_runs_only_the_selection(tmp_path: Path) -> None:
         "errors": 0,
         "skipped": 0,
     }
+
+
+def test_current_failures_drop_when_test_file_is_deleted(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    shutil.copytree(FIXTURES / "py_failing", root)
+    state = tmp_path / "state"
+    Indexer(root, state).index()
+    TestRunner(root, state).run()
+    with TestClient(create_app(root, state)) as client:
+        status = client.get("/api/tests/status").json()
+        assert (status["failing"], status["known_tests"]) == (1, 3)
+        assert len(client.get("/api/tests/failures").json()) == 1
+        (root / "tests" / "test_calc.py").unlink()
+        Indexer(root, state).index()
+        status = client.get("/api/tests/status").json()
+        assert (status["failing"], status["known_tests"]) == (0, 0)
+        assert client.get("/api/tests/failures").json() == []

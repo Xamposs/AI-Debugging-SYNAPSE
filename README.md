@@ -29,4 +29,41 @@ synapse grammars fetch     # download grammars for new languages
 The observed repository is read-only: SYNAPSE writes only to its own state directory
 under `%LOCALAPPDATA%\synapse` (or `$XDG_STATE_HOME/synapse` on other platforms).
 
+## Use with coding agents
+
+SYNAPSE provides a local MCP server. Give it a project path, or use `synapse mcp
+--project <id>` for a project registered in the hub. It indexes before starting the
+stdio server.
+
+OpenCode (`opencode.json`):
+
+```json
+{ "mcp": { "servers": { "synapse": {
+    "type": "local",
+    "command": ["synapse", "mcp", "C:\\path\\to\\project"] } } } }
+```
+
+Codex (`~/.codex/config.toml`):
+
+```toml
+[mcp_servers.synapse]
+command = "synapse"
+args = ["mcp", "C:\\path\\to\\project"]
+```
+
+Claude Code:
+
+```text
+claude mcp add synapse -- synapse mcp C:\path\to\project
+```
+
+Add this workflow to a project's `AGENTS.md` if useful:
+
+```markdown
+Before editing a failing area, check `synapse_failures` and `synapse_suspects`,
+then read relevant code with `synapse_node`. After editing, call
+`synapse_affected_tests` for the changed node IDs and pass the resulting test IDs
+to `synapse_run_tests`. Check `synapse_failures` again.
+```
+
 See `docs/decisions/ADR-001-synapse-architecture.md` for the architecture.

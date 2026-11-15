@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import math
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Literal
+from typing import Any, Literal
 
 from encomm_synapse.model import Edge, Node
 from encomm_synapse.paths import db_path
@@ -35,6 +36,19 @@ class Suspect:
     score: float
     failed: int
     passed: int
+
+
+@dataclass(frozen=True)
+class TestState:
+    """The current test state of a project: its failures and how many tests are known."""
+
+    failures: list[dict[str, Any]]
+    known_tests: int
+
+    @property
+    def failing(self) -> int:
+        """Return the number of tests whose latest status is ``failed`` or ``error``."""
+        return len(self.failures)
 
 
 def to_graph_test_id(node_id: str) -> str:
@@ -147,6 +161,46 @@ def select_tests(state_dir: Path, changed: list[str]) -> Selection:
     return Selection(test_ids=sorted(by_coverage | by_static), source=source)
 
 
+def current_test_state(state_dir: Path) -> TestState:
+    """Return the current failures and known tests, ignoring tests whose file was deleted.
+
+    A partial run only rewrites the statuses of the tests it ran, so the failures come
+    from the stored per-test state, never from the last run alone.
+    """
+    with Store(db_path(state_dir)) as store:
+        nodes = store.nodes()
+        statuses = store.test_statuses()
+        details = store.test_details()
+
+    files = {node.path for node in nodes if node.kind == "file"}
+    known = sorted(test_id for test_id in statuses if test_id.partition("::")[0] in files)
+    failures: list[dict[str, Any]] = []
+    for test_id in known:
+        status = statuses[test_id]
+        if status not in FAILING_STATUSES:
+            continue
+        failures.append(_failure_payload(test_id, status, details.get(test_id)))
+    return TestState(failures=failures, known_tests=len(known))
+
+
+def _failure_payload(test_id: str, status: str, stored: str | None) -> dict[str, Any]:
+    """Return the stored ``test.result`` payload of one test, filled in when missing."""
+    payload: dict[str, Any] = {}
+    if stored is not None:
+        try:
+            parsed = json.loads(stored)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict):
+            payload = parsed
+    payload.setdefault("test_id", test_id)
+    payload.setdefault("status", status)
+    payload.setdefault("message", None)
+    payload.setdefault("frames", [])
+    payload.setdefault("failure_path", [])
+    return payload
+
+
 def suspect_scores(state_dir: Path) -> dict[str, float]:
     """Return every node with a positive Ochiai score."""
     return {suspect.node_id: suspect.score for suspect in suspects(state_dir, limit=10**9)}
@@ -159,6 +213,12 @@ def suspects(state_dir: Path, limit: int = 20) -> list[Suspect]:
         coverage = store.coverage_by_node()
         statuses = store.test_statuses()
 
+    files = {node.path for node in nodes.values() if node.kind == "file"}
+    statuses = {
+        test_id: status
+        for test_id, status in statuses.items()
+        if test_id.partition("::")[0] in files
+    }
     failing_total = sum(1 for status in statuses.values() if status in FAILING_STATUSES)
     ranked: list[Suspect] = []
     for node_id, covering in coverage.items():

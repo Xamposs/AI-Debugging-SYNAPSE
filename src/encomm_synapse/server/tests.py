@@ -11,7 +11,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from encomm_synapse.analysis import select_tests
+from encomm_synapse.analysis import current_test_state, select_tests
 from encomm_synapse.paths import db_path
 from encomm_synapse.runner.adapters import (
     Adapter,
@@ -21,7 +21,7 @@ from encomm_synapse.runner.adapters import (
     load_config,
     save_config,
 )
-from encomm_synapse.runner.run import TestRunner
+from encomm_synapse.runner.run import RUN_BUSY, RunBusyError, TestRunner, run_lock_held
 from encomm_synapse.store import Store
 
 AUTO_RUN_DELAY_S = 2.0
@@ -90,6 +90,7 @@ class TestService:
             selection = list(self._selection) if running and self._selection else None
         config = self.config()
         adapter = self.adapter()
+        tests_now = current_test_state(self.state_dir)
         with Store(db_path(self.state_dir)) as store:
             coverage_tests, coverage_nodes = store.coverage_counts()
         return {
@@ -101,8 +102,14 @@ class TestService:
             "selection": selection,
             "coverage_tests": coverage_tests,
             "coverage_nodes": coverage_nodes,
+            "failing": tests_now.failing,
+            "known_tests": tests_now.known_tests,
             "last_run": self.last_run(),
         }
+
+    def failures(self) -> list[dict[str, Any]]:
+        """Return the current failures: the stored detail of every failing test."""
+        return current_test_state(self.state_dir).failures
 
     def last_run(self) -> dict[str, Any] | None:
         """Return the payload of the newest ``test.run.finished`` event."""
@@ -129,12 +136,14 @@ class TestService:
 
     def start(self, trigger: str = "manual", selection: list[str] | None = None) -> str:
         """Start one background run and return its id."""
+        if run_lock_held(self.state_dir, self.config().timeout_s):
+            raise RunBusy(RUN_BUSY)
         adapter = self.adapter()
         if adapter is None:
             raise NoAdapter("no test runner detected; set a command")
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
-                raise RunBusy("a test run is already active")
+                raise RunBusy(RUN_BUSY)
             run_id = uuid.uuid4().hex[:16]
             chosen = list(selection) if selection else None
             thread = threading.Thread(
@@ -152,9 +161,18 @@ class TestService:
     def _work(self, trigger: str, run_id: str, selection: list[str] | None) -> None:
         pending = False
         try:
-            TestRunner(self.root, self.state_dir).run(
-                trigger=trigger, run_id=run_id, selection=selection
-            )
+            try:
+                TestRunner(self.root, self.state_dir).run(
+                    trigger=trigger, run_id=run_id, selection=selection
+                )
+            except RunBusyError:
+                if trigger == "auto" and selection:
+                    with self._lock:
+                        self._pending_ids.update(selection)
+                self._append(
+                    "test.run.busy",
+                    {"run_id": run_id, "trigger": trigger, "reason": RUN_BUSY},
+                )
         finally:
             with self._lock:
                 self._thread = None
@@ -220,7 +238,7 @@ class TestService:
         except RunBusy:
             with self._lock:
                 self._pending_ids.update(changed)
-                self._pending_after = True
+                self._pending_after = self._thread is not None and self._thread.is_alive()
 
     def _append(self, event_type: str, payload: dict[str, Any]) -> None:
         with Store(db_path(self.state_dir)) as store:
@@ -246,7 +264,7 @@ def update_config(service: TestService, body: UpdateConfig) -> dict[str, Any]:
 
 
 def install_test_api(app: FastAPI, service: TestService) -> None:
-    """Register the four test endpoints on ``app`` (also under a hub mount)."""
+    """Register the test endpoints on ``app`` (also under a hub mount)."""
 
     @app.post("/api/tests/run")
     def run_tests(trigger: str = "manual") -> JSONResponse:
@@ -266,6 +284,10 @@ def install_test_api(app: FastAPI, service: TestService) -> None:
     @app.get("/api/tests/results")
     def tests_results(run_id: str | None = None) -> list[dict[str, Any]]:
         return service.results(run_id)
+
+    @app.get("/api/tests/failures")
+    def tests_failures() -> list[dict[str, Any]]:
+        return service.failures()
 
     @app.put("/api/tests/config")
     def tests_config(body: UpdateConfig) -> dict[str, Any]:
