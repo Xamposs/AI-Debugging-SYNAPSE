@@ -12,6 +12,7 @@ from typing import Any
 
 from encomm_synapse.analysis import current_test_state, is_test_node, select_tests
 from encomm_synapse.bench import _ignore
+from encomm_synapse.diagnosis.patching import apply_diff, apply_edits, canonical_diff
 from encomm_synapse.graph.indexer import Indexer
 from encomm_synapse.paths import db_path
 from encomm_synapse.runner import adapters
@@ -132,12 +133,25 @@ def verify_patch(
     timeout: float,
     keep_work: bool = False,
     secret_values: tuple[str, ...] = (),
+    edits: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Return a verdict backed by selected tests, never applying a patch to the target."""
     deadline = time.monotonic() + timeout
-    if not patch.strip():
-        return {"verdict": "empty", "output": ""}
-    paths = patch_paths(patch)
+    if edits is not None:
+        if not edits:
+            return {"verdict": "empty", "output": ""}
+        edit_paths: list[str] = []
+        for edit in edits:
+            path = edit["path"]
+            parsed = patch_paths(f"diff --git a/{path} b/{path}\n")
+            if parsed is None:
+                return {"verdict": "does_not_apply", "output": "unsupported or unsafe path"}
+            edit_paths.extend(parsed)
+        paths: list[str] | None = edit_paths
+    else:
+        if not patch.strip():
+            return {"verdict": "empty", "output": ""}
+        paths = patch_paths(patch)
     if paths is None:
         return {"verdict": "does_not_apply", "output": "unsupported or unsafe diff"}
     with Store(db_path(state)) as store:
@@ -151,6 +165,16 @@ def verify_patch(
         return {"verdict": "unverified", "output": "git not found"}
     root = root.resolve()
     directory = directory.resolve()
+    for name in paths:
+        source = root / name
+        if not source.resolve().is_relative_to(root) or any(
+            (root.joinpath(*PurePosixPath(name).parts[:index])).is_symlink()
+            for index in range(1, len(PurePosixPath(name).parts) + 1)
+        ):
+            return {
+                "verdict": "does_not_apply",
+                "output": "path contains a symlink or escapes target",
+            }
     if directory == root or directory.is_relative_to(root):
         return {"verdict": "unverified", "output": "diagnosis directory is inside target"}
     if role not in {"a", "b", "arbiter"} or round_number < 0:
@@ -167,30 +191,41 @@ def verify_patch(
             target = (work / path).resolve()
             if not target.is_relative_to(work):
                 return {"verdict": "does_not_apply", "output": "diff path escapes work copy"}
-        for command in ([*git, "apply", "--check", "-"], [*git, "apply", "-"]):
-            result = subprocess.run(
-                command,
-                cwd=work,
-                input=patch.encode("utf-8"),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                timeout=max(0.1, deadline - time.monotonic()),
-                check=False,
-            )
-            if result.returncode:
-                return {
-                    "verdict": "does_not_apply",
-                    "output": result.stdout.decode("utf-8", "replace")[-4000:],
-                }
+        try:
+            if edits is not None:
+                apply_edits(work, edits)
+                strategy = "edits"
+            else:
+                strategy = apply_diff(work, git, patch, deadline)
+                for name in paths:
+                    original = root / name
+                    target = work / name
+                    if original.is_file() and target.is_file():
+                        before = original.read_bytes()
+                        if b"\r\n" in before and b"\n" not in before.replace(b"\r\n", b""):
+                            after_bytes = target.read_bytes().replace(b"\r\n", b"\n")
+                            target.write_bytes(after_bytes.replace(b"\n", b"\r\n"))
+            canonical = canonical_diff(root, work, paths)
+        except (ValueError, UnicodeError) as exc:
+            return {"verdict": "does_not_apply", "output": str(exc)}
+        artifact = {"patch": canonical, "apply_strategy": strategy}
         changed = [node.id for node in nodes if node.path in paths and node.kind != "file"]
         failing = {str(item["test_id"]) for item in current_test_state(state).failures}
         selected = sorted(failing | set(select_tests(state, changed).test_ids))
         if not failing or not selected:
-            return {"verdict": "unverified", "output": "no previously failing tests are known"}
+            return {
+                "verdict": "unverified",
+                "output": "no previously failing tests are known",
+                **artifact,
+            }
         Indexer(work, work_state).index()
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return {"verdict": "unverified", "output": "verification time budget exceeded"}
+            return {
+                "verdict": "unverified",
+                "output": "verification time budget exceeded",
+                **artifact,
+            }
         save_config(work_state, TestConfig(timeout_s=remaining))
         extra = [work, *([work / "src"] if (work / "src").is_dir() else [])]
         summary = TestRunner(
@@ -209,6 +244,7 @@ def verify_patch(
                 "verdict": "unverified",
                 "output": summary.error or "selected tests did not all run",
                 "test_output": output,
+                **artifact,
             }
         bad = {test_id for test_id in selected if after[test_id] in {"failed", "error"}}
         regressions = {test_id for test_id in bad if baseline.get(test_id) == "passed"}
@@ -221,7 +257,13 @@ def verify_patch(
             verdict = "partial"
         else:
             verdict = "no_effect"
-        return {"verdict": verdict, "output": output, "tests": selected}
+        return {
+            "verdict": verdict,
+            "output": output,
+            "tests": selected,
+            "patch": canonical,
+            "apply_strategy": strategy,
+        }
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         return {"verdict": "unverified", "output": str(exc)}
     finally:

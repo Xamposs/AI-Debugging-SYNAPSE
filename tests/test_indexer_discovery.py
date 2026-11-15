@@ -88,6 +88,10 @@ def test_missing_grammar_is_reported_and_never_downloaded(
     summary = Indexer(root, state).index()
 
     assert summary.missing_grammars == ["python"]
+    with Store(db_path(state)) as store:
+        event = store.latest_event("graph.indexed")
+    assert event is not None
+    assert event.payload["missing_grammars"] == [{"language": "python", "files": 4}]
     assert summary.files == 0
     assert summary.nodes == 0
     assert summary.skipped_files == 4

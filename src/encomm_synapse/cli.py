@@ -100,6 +100,12 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     bench_parser.add_argument("--state-dir", default=None, help="override the state directory")
 
+    doctor_parser = commands.add_parser("doctor", help="check local project prerequisites")
+    doctor_parser.add_argument("path", nargs="?", default=".")
+    doctor_parser.add_argument("--state-dir", default=None)
+    doctor_parser.add_argument("--json", dest="as_json", action="store_true")
+    doctor_parser.add_argument("--online", action="store_true")
+
     diagnose_parser = commands.add_parser(
         "diagnose", help="diagnose failing tests with configured models"
     )
@@ -289,6 +295,20 @@ def main(argv: list[str] | None = None) -> int:
         print(f"uncovered sites dropped: {report.uncovered_dropped}")
         print(f"report: {report.report_dir}")
         return 0
+
+    if args.command == "doctor":
+        from encomm_synapse.doctor import inspect, missing
+
+        root = _require_directory(args.path)
+        if root is None:
+            return 1
+        doctor_report = inspect(root, _state_dir(root, args.state_dir), online=args.online)
+        if args.as_json:
+            print(json.dumps(doctor_report, ensure_ascii=False))
+        else:
+            for key, value in doctor_report.items():
+                print(f"{key}: {json.dumps(value, ensure_ascii=False)}")
+        return int(missing(doctor_report))
 
     if args.command == "diagnose":
         from encomm_synapse.analysis import current_test_state

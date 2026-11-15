@@ -93,12 +93,12 @@ class LanguageRegistry:
             return None
         if lang in self._plans:
             return self._plans[lang]
-        text = composed_query_text(lang)
-        if not text.strip():
-            self._plans[lang] = None
-            return None
         if lang not in self._downloaded:
             self._missing.add(lang)
+            self._plans[lang] = None
+            return None
+        text = composed_query_text(lang)
+        if not text.strip():
             self._plans[lang] = None
             return None
         try:

@@ -21,7 +21,9 @@ from encomm_synapse.store import Store
 
 SYSTEM_RULES = """Answer with one JSON object only:
 {"root_cause_node": "<node id from the context>", "explanation": "...", "confidence": 0.0,
-"patch": "<unified diff with a/ and b/ paths, or empty>"}.
+"edits": [{"path": "<relative path>", "old": "<exact source>", "new": "<replacement>"}],
+"patch": "<alternative unified diff with a/ and b/ paths, or empty>"}.
+Prefer edits: copy old exactly from the source in the context, with enough lines to be unique.
 Tests define correct behaviour. Never change, delete or weaken a test;
 a patch touching a test file is rejected.
 Make the smallest patch that fixes the root cause, not the symptom.
@@ -33,6 +35,14 @@ RETRY = (
 )
 
 
+class Edit(BaseModel):
+    """An exact replacement within one file."""
+
+    path: str
+    old: str
+    new: str
+
+
 class Answer(BaseModel):
     """The constrained part of a model response."""
 
@@ -40,7 +50,8 @@ class Answer(BaseModel):
     root_cause_node: str = Field(min_length=1)
     explanation: str
     confidence: float = Field(ge=0, le=1)
-    patch: str
+    patch: str = ""
+    edits: list[Edit] | None = None
     choice: str | None = None
 
 
@@ -78,6 +89,7 @@ def _ask(
     timeout: float,
     deadline: float,
     valid_nodes: set[str] | None = None,
+    user_rules: str = "",
 ) -> dict[str, Any]:
     started = time.monotonic()
     for attempt in range(2):
@@ -87,7 +99,7 @@ def _ask(
         try:
             text = complete(
                 provider,
-                SYSTEM_RULES,
+                SYSTEM_RULES + ("\n\nUser rules\n" + user_rules if user_rules else ""),
                 user + ("\n\n" + RETRY if attempt else ""),
                 min(timeout, remaining),
             )
@@ -219,7 +231,9 @@ def diagnose(
                     timeout=min(config.timeout_s, remaining),
                     keep_work=keep_work,
                     secret_values=tuple(hidden),
+                    **({"edits": record["edits"]} if record.get("edits") is not None else {}),
                 )
+            record["patch"] = ""
             record.update(_sanitize(verification, hidden))
         history.append(record)
         event(
@@ -241,6 +255,8 @@ def diagnose(
     def ask_round(
         role_names: list[str], round_number: int, prompts: dict[str, str]
     ) -> dict[str, dict[str, Any]]:
+        for role in role_names:
+            event("diagnosis.progress", {"id": identifier, "role": role, "status": "asking"})
         with ThreadPoolExecutor(max_workers=len(role_names)) as pool:
             futures = {
                 role: pool.submit(
@@ -250,11 +266,16 @@ def diagnose(
                     config.timeout_s,
                     deadline,
                     valid_nodes,
+                    config.rules,
                 )
                 for role in role_names
             }
             answers = {role: futures[role].result() for role in role_names}
-        return {role: verify(answers[role], role, round_number) for role in role_names}
+        verified: dict[str, dict[str, Any]] = {}
+        for role in role_names:
+            event("diagnosis.progress", {"id": identifier, "role": role, "status": "verifying"})
+            verified[role] = verify(answers[role], role, round_number)
+        return verified
 
     participants: list[str] = [role for role in ("a", "b") if role in roles]
     latest = ask_round(participants, 0, {role: context for role in participants})
@@ -333,6 +354,15 @@ def diagnose(
     patch = winner.get("patch", "") if winner else ""
     if patch:
         (directory / "winner.patch").write_text(patch, encoding="utf-8", newline="\n")
+    with Store(db_path(state)) as store:
+        location = next(
+            (
+                f"{node.path}:{node.start_line}"
+                for node in store.nodes()
+                if winner and node.id == winner.get("root_cause_node")
+            ),
+            None,
+        )
     result: dict[str, Any] = _sanitize(
         {
             "id": identifier,
@@ -340,6 +370,7 @@ def diagnose(
             "winner": winner.get("role") if winner else None,
             "root_cause_node": winner.get("root_cause_node") if winner else None,
             "explanation": winner.get("explanation") if winner else None,
+            "root_cause_location": location,
             "patch_path": str(directory / "winner.patch") if patch else None,
             "patch_changed_lines": _changed_lines(patch),
             "failure_ids": failure_ids,

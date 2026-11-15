@@ -65,19 +65,25 @@
         <div id="llm-providers"></div>
         <h3>Add or edit provider</h3>
         <div class="llm-fields">
+          <label>Preset <select id="llm-preset"></select></label>
+          <button class="btn" id="llm-local" type="button">Find local models</button>
+          <div id="llm-local-results"></div>
           <label>Name <input id="llm-name" /></label>
           <label>Kind <select id="llm-kind"><option value="openai">OpenAI compatible</option><option value="anthropic">Anthropic</option></select></label>
           <label>Base URL <input id="llm-url" /></label>
-          <label>Model <input id="llm-model" /></label>
+          <label>Model <input id="llm-model" list="llm-models" /><datalist id="llm-models"></datalist></label>
+          <button class="btn" id="llm-models-load" type="button">List models for saved provider</button>
           <label>API key <input id="llm-key" type="password" autocomplete="off" /></label>
           <label>Key environment variable <input id="llm-key-env" /></label>
           <button class="btn" id="llm-provider-save" type="button">Save provider</button>
         </div>
         <h3>Roles and options</h3>
+        <p id="llm-same-warning" hidden>Two copies of the same model agree with each other; use two different model families.</p>
         <div class="llm-fields">
           <label>Model A <select id="llm-role-a"></select></label>
           <label>Model B <select id="llm-role-b"></select></label>
           <label>Arbiter <select id="llm-role-arbiter"></select></label>
+          <label>User rules <textarea id="llm-rules"></textarea></label>
           <label>Review rounds <input id="llm-rounds" type="number" min="0" max="10" /></label>
           <label><input id="llm-auto" type="checkbox" /> Auto diagnose new failure sets</label>
           <button class="btn primary" id="llm-options-save" type="button">Save options</button>

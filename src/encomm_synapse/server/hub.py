@@ -28,6 +28,7 @@ from encomm_synapse.llm.client import LlmError, complete
 from encomm_synapse.llm.config import load_config as load_llm_config
 from encomm_synapse.llm.config import merge_masks, public_config
 from encomm_synapse.llm.config import save_config as save_llm_config
+from encomm_synapse.llm.discovery import local_models, models
 from encomm_synapse.paths import db_path
 from encomm_synapse.projects import Project, ProjectRegistry
 from encomm_synapse.server.app import WEB_DIR, create_app
@@ -209,10 +210,14 @@ def create_hub_app(
     async def reject_foreign_origin(
         request: Request, call_next: Callable[[Request], Awaitable[Response]]
     ) -> Response:
-        if request.method in UNSAFE_METHODS:
+        if request.method in UNSAFE_METHODS or request.url.path.startswith(
+            ("/api/llm/local", "/api/llm/models/")
+        ):
             origin = request.headers.get("origin")
             host = request.headers.get("host")
-            if origin_refused(origin, host, hosts):
+            if request.headers.get("sec-fetch-site") == "cross-site" or origin_refused(
+                origin, host, hosts
+            ):
                 return JSONResponse({"detail": "origin not allowed"}, status_code=403)
         return await call_next(request)
 
@@ -271,6 +276,20 @@ def create_hub_app(
             raise HTTPException(
                 status_code=400, detail="invalid LLM configuration or configuration directory"
             ) from exc
+
+    @app.get("/api/llm/local")
+    def find_local_models() -> list[dict[str, object]]:
+        return local_models()
+
+    @app.get("/api/llm/models/{provider_name}")
+    def provider_models(provider_name: str) -> dict[str, object]:
+        try:
+            provider = load_llm_config(config_dir).providers.get(provider_name)
+            if provider is None:
+                raise HTTPException(status_code=404, detail="unknown provider")
+            return {"models": models(provider)}
+        except (OSError, ValueError, TypeError) as exc:
+            raise HTTPException(status_code=502, detail="model discovery failed") from exc
 
     @app.post("/api/llm/test/{provider_name}")
     def test_llm(provider_name: str) -> dict[str, Any]:

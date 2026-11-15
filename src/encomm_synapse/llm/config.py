@@ -63,6 +63,7 @@ class LlmConfig(BaseModel):
     timeout_s: float = Field(default=180, gt=0)
     max_context_chars: int = Field(default=60000, ge=1)
     auto_diagnose: bool = False
+    rules: str = ""
 
     @model_validator(mode="after")
     def check_roles(self) -> LlmConfig:

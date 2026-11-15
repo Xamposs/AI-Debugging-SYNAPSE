@@ -15,12 +15,12 @@ function diagnosisText(tag, text) {
 async function showDiagnosis(result) {
   diagnosisResult.replaceChildren();
   const messages = {
-    agreed_verified: "Both models agree and the patch makes the failing tests pass.",
-    verified: "A patch makes the failing tests pass.",
-    agreed_unverified: "Both models agree; no patch was verified.",
-    arbitrated: `Models disagreed; the arbiter chose ${result.winner}.`,
-    disagreed: "The models disagreed and no patch was verified.",
-    unverified: "The diagnosis was not verified by tests.",
+    agreed_verified: "Both models found the same cause and the patch makes the failing tests pass",
+    verified: `A patch makes the failing tests pass (model ${result.winner})`,
+    agreed_unverified: "Both models blame the same code, but no patch was proven",
+    arbitrated: `The models disagreed; the arbiter chose ${result.winner}`,
+    disagreed: "The models disagreed and there is no arbiter",
+    unverified: "No patch could be proven",
   };
   diagnosisStatus.textContent = messages[result.status] || result.status;
   if (result.root_cause_node) {
@@ -35,13 +35,25 @@ async function showDiagnosis(result) {
     diagnosisResult.append(focus);
   }
   const table = document.createElement("table");
+  const header = document.createElement("tr");
+  for (const label of ["Round", "Role", "Provider / model", "Root cause", "Confidence", "Verdict", "Applied with", "Time"]) {
+    header.append(diagnosisText("th", label));
+  }
+  table.append(header);
   for (const answer of result.answers || []) {
     const row = document.createElement("tr");
-    for (const value of [answer.round, answer.role, answer.provider, answer.model, answer.verdict]) {
+    for (const value of [answer.round, answer.role, `${answer.provider || ""} / ${answer.model || ""}`, answer.root_cause_node, answer.confidence, answer.verdict, answer.apply_strategy, answer.duration_ms == null ? "" : `${answer.duration_ms} ms`]) {
       row.append(diagnosisText("td", String(value ?? "")));
     }
-    table.append(row);
-    diagnosisResult.append(diagnosisText("p", `${answer.role}: ${answer.explanation || answer.error || ""}`));
+    const detail = document.createElement("tr");
+    detail.hidden = true;
+    const cell = document.createElement("td");
+    cell.colSpan = 8;
+    cell.append(diagnosisText("p", answer.explanation || answer.error || ""));
+    cell.append(diagnosisText("pre", answer.test_output || answer.output || ""));
+    detail.append(cell);
+    row.addEventListener("click", () => { detail.hidden = !detail.hidden; });
+    table.append(row, detail);
   }
   diagnosisResult.append(table);
   if (result.patch_path) {
@@ -56,6 +68,14 @@ async function showDiagnosis(result) {
       download.className = "btn";
       download.href = `api/diagnoses/${encodeURIComponent(result.id)}/patch`;
       download.download = "synapse.patch";
+      const agent = diagnosisText("button", "Copy for agent");
+      agent.className = "btn";
+      agent.addEventListener("click", () => {
+        const tests = (result.failure_ids || []).join(", ");
+        const text = `Failing tests: ${tests}\nRoot cause: ${result.root_cause_node} (${result.root_cause_location || "location unknown"})\n${result.explanation || ""}\n\n${patch}\nSYNAPSE verified this patch in a copy: ${tests} pass. Apply it, then run ${tests}.`;
+        navigator.clipboard.writeText(text);
+      });
+      if ((result.answers || []).some((answer) => answer.role === result.winner && answer.verdict === "fixed")) diagnosisResult.append(agent);
       diagnosisResult.append(pre, copy, download);
     }
   }
@@ -67,12 +87,16 @@ window.onDiagnosisEvent = (event) => {
     diagnosisId = payload.id;
     diagnosisEvents.replaceChildren();
     for (const [role, provider] of Object.entries(payload.roles || {})) {
-      diagnosisEvents.append(diagnosisText("p", `${role}: ${provider.provider} · ${provider.model}`));
+      const line = diagnosisText("p", `${role}: asking · ${provider.provider} / ${provider.model}`);
+      line.dataset.role = role;
+      diagnosisEvents.append(line);
     }
   } else if (diagnosisId && payload.id !== diagnosisId) {
     return;
-  } else if (event.type === "diagnosis.answer") {
-    diagnosisEvents.append(diagnosisText("p", `Round ${payload.round} · ${payload.role}: ${payload.verdict}`));
+  } else if (event.type === "diagnosis.progress" || event.type === "diagnosis.answer") {
+    let line = Array.from(diagnosisEvents.children).find((item) => item.dataset.role === payload.role);
+    if (!line) { line = diagnosisText("p", ""); line.dataset.role = payload.role; diagnosisEvents.append(line); }
+    line.textContent = `${payload.role}: ${payload.status || payload.verdict}`;
   } else if (event.type === "diagnosis.finished") {
     fetch(`api/diagnoses/${encodeURIComponent(payload.id)}`)
       .then((response) => response.json()).then(showDiagnosis).catch(() => {});

@@ -6,6 +6,7 @@ import hashlib
 import os
 import subprocess
 import time
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -370,6 +371,7 @@ class Indexer:
             reparsed_files = 0
             removed_files = 0
             skipped_files = 0
+            missing_counts: Counter[str] = Counter()
             changed: set[str] = set()
             seen: set[str] = set()
 
@@ -400,6 +402,12 @@ class Indexer:
                 lang = languages.detect_language(str(path))
                 plan = registry.plan(lang, len(data)) if lang is not None else None
                 if lang is None or plan is None:
+                    if (
+                        lang is not None
+                        and len(data) <= languages.MAX_FILE_BYTES
+                        and lang in registry.missing_grammars
+                    ):
+                        missing_counts[lang] += 1
                     skipped_files += 1
                     if rel in existing:
                         snapshot()
@@ -467,6 +475,9 @@ class Indexer:
                 duration_ms=int((time.perf_counter() - started) * 1000),
             )
             payload: dict[str, object] = summary.model_dump()
+            payload["missing_grammars"] = [
+                {"language": lang, "files": count} for lang, count in sorted(missing_counts.items())
+            ]
             payload["changed_files"] = sorted(changed)
             store.append_event("graph.indexed", payload)
 

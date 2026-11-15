@@ -729,6 +729,10 @@ async function loadFeed() {
 
 function updateStats() {
   const summary = state.summary || {};
+  const missing = (summary.missing_grammars || []).filter((item) => typeof item === "object" && item.files > 0);
+  const banner = document.getElementById("missing-grammars");
+  banner.hidden = missing.length === 0;
+  if (missing.length) banner.textContent = `${missing.reduce((sum, item) => sum + item.files, 0)} files in ${missing.map((item) => item.language).join(", ")} are not mapped: run synapse grammars fetch`;
   setText("stat-files", fmt(summary.files || 0));
   setText("stat-symbols", fmt(Math.max(0, (summary.nodes || 0) - (summary.files || 0))));
   setText("stat-edges", fmt(summary.edges || 0));

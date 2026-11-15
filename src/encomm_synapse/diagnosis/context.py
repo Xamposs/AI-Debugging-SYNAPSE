@@ -13,6 +13,27 @@ from encomm_synapse.runner.adapters import detect_adapters, load_config
 from encomm_synapse.store import Store
 
 
+def project_instructions(root: Path) -> str:
+    """Read bounded project instructions without leaving the target tree."""
+    root = root.resolve()
+    instruction_rows: list[str] = []
+    for relative in (
+        "AGENTS.md",
+        "CLAUDE.md",
+        "CONTRIBUTING.md",
+        ".github/copilot-instructions.md",
+    ):
+        path = (root / relative).resolve()
+        if not path.is_relative_to(root):
+            continue
+        try:
+            content = path.read_text(encoding="utf-8", errors="replace")[:4000]
+        except OSError:
+            continue
+        instruction_rows.append(f"### {relative}\n{content}")
+    return "# Project instructions\n" + "\n\n".join(instruction_rows)
+
+
 def build_context(root: Path, state: Path, limit: int) -> str:
     """Return the highest-priority context sections that fit the requested character limit."""
     root = root.resolve()
@@ -86,6 +107,7 @@ def build_context(root: Path, state: Path, limit: int) -> str:
             f"{item.node_id}: score={item.score} proximity={item.proximity}" for item in ranked
         ),
         "# Source\n" + "\n".join(source_rows),
+        project_instructions(root),
         "# Recent node changes\n"
         + "\n".join(
             f"{event.ts}: {json.dumps(event.payload, ensure_ascii=False)}" for event in events

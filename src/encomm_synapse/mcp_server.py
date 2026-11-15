@@ -353,7 +353,7 @@ def create_mcp_server(root: Path, state_dir: Path) -> MCPServer[Any]:
         try:
             result = diagnose(target, state_dir, config)
             patch = (
-                Path(result["patch_path"]).read_text(encoding="utf-8")
+                Path(result["patch_path"]).read_bytes().decode("utf-8")
                 if result["patch_path"]
                 else ""
             )

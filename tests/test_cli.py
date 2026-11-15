@@ -126,3 +126,23 @@ def test_hub_builds_the_app_without_serving(
 
     assert cli.main(["hub", "--port", "9912"]) == 0
     assert opened == ["http://127.0.0.1:9912/"]
+
+
+def test_doctor_json_reports_missing_grammar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import json
+
+    from encomm_synapse import doctor
+    from encomm_synapse.cli import main
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "sample.py").write_text("pass\n", encoding="utf-8")
+    monkeypatch.setattr(doctor, "downloaded_languages", lambda: set())
+    code = main(["doctor", str(root), "--state-dir", str(tmp_path / "state"), "--json"])
+    result = json.loads(capsys.readouterr().out)
+    assert code == 1
+    assert result["grammars"] == [{"language": "python", "status": "missing"}]
+    assert result["state"]["size_bytes"] == 0
+    assert set(result["mcp"]) == {"Codex", "Claude Code", "OpenCode"}

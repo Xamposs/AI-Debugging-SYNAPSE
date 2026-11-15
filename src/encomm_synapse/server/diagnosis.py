@@ -14,6 +14,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 
 from encomm_synapse.analysis import current_test_state
 from encomm_synapse.diagnosis.consensus import SYSTEM_RULES, diagnose
+from encomm_synapse.diagnosis.context import project_instructions
 from encomm_synapse.llm.config import load_config, redact, secrets
 from encomm_synapse.paths import db_path, default_config_dir
 from encomm_synapse.store import Store
@@ -124,7 +125,14 @@ def install_diagnosis_api(app: FastAPI, service: DiagnosisService) -> None:
 
     @app.get("/api/diagnoses/rules")
     def diagnosis_rules() -> dict[str, str]:
-        return {"rules": SYSTEM_RULES}
+        config = load_config(service.config_dir)
+        rules = redact(config.rules, secrets(config))
+        return {
+            "rules": SYSTEM_RULES
+            + ("\n\nUser rules\n" + rules if rules else "")
+            + "\n\n"
+            + redact(project_instructions(service.root), secrets(config))
+        }
 
     @app.get("/api/diagnoses/{identifier}")
     def diagnosis(identifier: str) -> dict[str, Any]:
@@ -139,4 +147,4 @@ def install_diagnosis_api(app: FastAPI, service: DiagnosisService) -> None:
         path = directory(identifier) / "winner.patch"
         if not path.is_file():
             raise HTTPException(status_code=404, detail="no patch")
-        return PlainTextResponse(path.read_text(encoding="utf-8"), media_type="text/x-diff")
+        return PlainTextResponse(path.read_bytes().decode("utf-8"), media_type="text/x-diff")

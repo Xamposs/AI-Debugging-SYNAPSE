@@ -506,3 +506,156 @@ def test_mcp_diagnosis_returns_patch(
     response = client.get(f"/api/diagnoses/{identifier}/patch")
     assert response.text == patch
     assert response.headers["content-type"].startswith("text/x-diff")
+
+
+def test_project_and_user_rules_are_sent(
+    fake_server: FakeServer, failing_project: tuple[Path, Path]
+) -> None:
+    root, state = failing_project
+    (root / "AGENTS.md").write_text("project-rule " + "x" * 5000, encoding="utf-8")
+    (root / ".github").mkdir()
+    (root / ".github" / "copilot-instructions.md").write_text("copilot-rule", encoding="utf-8")
+    context = build_context(root, state, 60000)
+    assert "# Project instructions" in context
+    assert "project-rule" in context and "copilot-rule" in context
+    assert "x" * 4001 not in context
+    cfg = LlmConfig(
+        providers={"a": provider(fake_server, "a")},
+        roles=Roles(a="a"),
+        rules="user-rule",
+        max_rounds=0,
+    )
+    fake_server.answers["a"] = [answer(), answer()]
+    diagnose(root, state, cfg)
+    request = fake_server.requests[0]["body"]["messages"]
+    assert "User rules\nuser-rule" in request[0]["content"]
+    assert "project-rule" in request[1]["content"]
+
+
+def test_edits_and_sloppy_patch_produce_canonical_diff(
+    failing_project: tuple[Path, Path], tmp_path: Path
+) -> None:
+    import subprocess
+
+    root, state = failing_project
+    target = root / "calc/core.py"
+    original = target.read_bytes()
+    old = 'raise ValueError(f"negative value: {value}")'
+    new = "return value"
+    directory = state / "diagnosis" / "edits"
+    directory.mkdir(parents=True)
+    edit = {"path": "calc/core.py", "old": old, "new": new}
+    result = verify_patch(root, state, directory, "a", 0, "ignored", edits=[edit], timeout=60)
+    assert result["verdict"] == "fixed"
+    assert result["apply_strategy"] == "edits"
+    assert (
+        subprocess.run(
+            ["git", "apply", "--check", "-"], cwd=root, input=result["patch"].encode(), check=False
+        ).returncode
+        == 0
+    )
+    assert target.read_bytes() == original
+    for bad in ("return", "not present"):
+        result = verify_patch(
+            root, state, directory, "a", 1, "", timeout=60, edits=[{**edit, "old": bad}]
+        )
+        assert result["verdict"] == "does_not_apply"
+    result = verify_patch(
+        root,
+        state,
+        directory,
+        "a",
+        2,
+        "",
+        timeout=60,
+        edits=[{**edit, "path": "tests/test_calc.py"}],
+    )
+    assert result["verdict"] == "rejected_test_edit"
+    patch = diff("calc/core.py", original.decode(), original.decode().replace(old, new))
+    patch = patch.replace("@@ -1,", "@@ -1,999", 1)
+    result = verify_patch(root, state, directory, "a", 3, patch, timeout=60)
+    assert result["verdict"] == "fixed"
+    assert result["apply_strategy"] == "recount"
+    assert (
+        subprocess.run(
+            ["git", "apply", "--check", "-"], cwd=root, input=result["patch"].encode(), check=False
+        ).returncode
+        == 0
+    )
+
+
+def test_local_model_discovery_is_loopback_and_configured(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from encomm_synapse.llm import discovery
+
+    class ModelsHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            assert self.path == "/v1/models"
+            data = json.dumps({"data": [{"id": "local-model"}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), ModelsHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        monkeypatch.setattr(discovery, "LOCAL_PORTS", (server.server_port,))
+        config_dir = tmp_path / "config"
+        app = create_hub_app(config_dir, watch=False, allowed_hosts=["testserver"])
+        client = TestClient(app)
+        assert (
+            client.get("/api/llm/local", headers={"Origin": "http://evil.test"}).status_code == 403
+        )
+        assert (
+            client.get("/api/llm/local", headers={"Sec-Fetch-Site": "cross-site"}).status_code
+            == 403
+        )
+        local = client.get("/api/llm/local").json()
+        assert local == [
+            {"base_url": f"http://127.0.0.1:{server.server_port}/v1", "models": ["local-model"]}
+        ]
+        cfg = LlmConfig(
+            providers={
+                "local": Provider(kind="openai", base_url=local[0]["base_url"], model="local-model")
+            }
+        )
+        save_config(cfg, config_dir)
+        assert client.get("/api/llm/models/local").json() == {"models": ["local-model"]}
+        assert client.get("/api/llm/models/missing").status_code == 404
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_canonical_diff_preserves_crlf_and_missing_final_newline(tmp_path: Path) -> None:
+    import subprocess
+
+    from encomm_synapse.diagnosis.patching import apply_diff, canonical_diff
+
+    root, work = tmp_path / "root", tmp_path / "work"
+    root.mkdir()
+    work.mkdir()
+    original = b"first\r\nsecond\r\nthird"
+    (root / "f.py").write_bytes(original)
+    (work / "f.py").write_bytes(original)
+    patch = (
+        "--- a/f.py\n+++ b/f.py\n@@ -1,3 +1,3 @@\n first\n-second\n"
+        "+changed\n third\n\\ No newline at end of file\n"
+    )
+    strategy = apply_diff(work, ["git"], patch, time.monotonic() + 5)
+    assert strategy in {"recount-ignore-whitespace-C1", "crlf+git-apply", "crlf+recount"}
+    canonical = canonical_diff(root, work, ["f.py"])
+    assert "\r\n" in canonical and "\\ No newline at end of file" in canonical
+    assert (
+        subprocess.run(
+            ["git", "apply", "--check", "-"], cwd=root, input=canonical.encode(), check=False
+        ).returncode
+        == 0
+    )
