@@ -14,7 +14,9 @@
       <div class="tests" aria-label="Test runner">
         <span class="testpill none" id="test-pill">no runner</span>
         <button class="btn" id="test-run" type="button">Run tests</button>
+        <button class="btn" id="test-map" type="button">Map tests</button>
         <button class="auto" id="test-auto" type="button" aria-pressed="false">auto</button>
+        <span class="coverage" id="coverage">coverage 0 tests</span>
       </div>
       <div class="live" aria-live="polite">
         <span class="dot offline" id="live-dot" aria-hidden="true"></span>
@@ -62,6 +64,10 @@
           <i class="swatch solid red"></i><span>failure path</span
           ><em id="legend-failures">0</em>
         </div>
+        <div class="legend">
+          <i class="swatch solid amber"></i><span>suspect heat</span
+          ><em id="legend-suspects">0</em>
+        </div>
         <h4>HOW MUCH IS DRAWN</h4>
         <div class="seg" id="drawn">
           <button type="button" data-q="0.15" class="on">The largest</button>
@@ -98,6 +104,13 @@
           FAILURES <span id="failure-count">0</span>
         </button>
         <div class="failures-body" id="failures-body"></div>
+      </section>
+
+      <section class="suspects" id="suspects">
+        <button type="button" class="feed-head" id="suspects-toggle" aria-expanded="true">
+          SUSPECTS <span id="suspect-count">0</span>
+        </button>
+        <div class="suspects-body" id="suspects-body"></div>
       </section>
 
       <aside class="panel detail hidden" id="detail" aria-live="polite"></aside>

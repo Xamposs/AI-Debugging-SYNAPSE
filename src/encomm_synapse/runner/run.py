@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import re
 import signal
@@ -11,9 +12,11 @@ import sys
 import time
 import uuid
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from encomm_synapse.analysis import suspects, to_graph_test_id, to_pytest_node_id
 from encomm_synapse.model import Node
 from encomm_synapse.paths import db_path
 from encomm_synapse.runner.adapters import (
@@ -29,8 +32,12 @@ from encomm_synapse.store import Store
 KEEP_RUNS = 5
 NO_ADAPTER = "no test runner detected; set a command"
 ZERO_TOTALS = {"tests": 0, "passed": 0, "failed": 0, "errors": 0, "skipped": 0}
+PLUGIN_NAME = "synapse_trace.py"
+SELECTION_LIMIT = 20_000
+TRACING_VERSION = (3, 12)
 
 DrivePattern = re.compile(r"^[A-Za-z]:/")
+_TRACING_SUPPORT: dict[str, bool] = {}
 
 
 @dataclass(frozen=True)
@@ -44,6 +51,8 @@ class RunSummary:
     totals: dict[str, int]
     failures: list[dict[str, Any]]
     error: str | None
+    traced: bool = False
+    selection: list[str] | None = None
 
 
 def _totals(cases: list[CaseResult]) -> dict[str, int]:
@@ -142,10 +151,113 @@ def failure_path(
     return out_frames, path
 
 
+def _supports_tracing(python: str) -> bool:
+    """Return True when ``python`` is 3.12 or newer; the answer is cached per interpreter."""
+    cached = _TRACING_SUPPORT.get(python)
+    if cached is not None:
+        return cached
+    supported = False
+    try:
+        probe = subprocess.run(
+            [python, "-c", "import sys; print(sys.version_info[0], sys.version_info[1])"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        major, minor = (int(part) for part in probe.stdout.split()[:2])
+        supported = (major, minor) >= TRACING_VERSION
+    except (OSError, ValueError, subprocess.SubprocessError):
+        supported = False
+    _TRACING_SUPPORT[python] = supported
+    return supported
+
+
+def _install_plugin(state_dir: Path) -> Path:
+    """Copy the tracing plugin into the state directory and return its folder."""
+    plugin_dir = state_dir / "plugin"
+    plugin_dir.mkdir(parents=True, exist_ok=True)
+    installed = plugin_dir / PLUGIN_NAME
+    source = Path(__file__).parent / PLUGIN_NAME
+    data = source.read_bytes()
+    if not installed.is_file() or installed.read_bytes() != data:
+        installed.write_bytes(data)
+    return plugin_dir
+
+
+def _decorator_node(nodes: list[Node], first_line: int) -> str | None:
+    """Return the node whose start line is the smallest one within ten lines after a hit."""
+    best: Node | None = None
+    for node in nodes:
+        if node.kind == "file":
+            continue
+        if not first_line <= node.start_line <= first_line + 10:
+            continue
+        if best is None or node.start_line < best.start_line:
+            best = node
+    return best.id if best is not None else None
+
+
+def _hit_node(nodes: list[Node], line: int) -> str | None:
+    """Map one trace hit to the innermost node, falling back to the decorator rule."""
+    innermost = _innermost(nodes, line)
+    if innermost is not None:
+        return innermost
+    return _decorator_node(nodes, line)
+
+
+def _ingest(root: Path, state_dir: Path, trace: Path, cases: list[CaseResult], run_id: str) -> None:
+    """Write coverage rows from ``trace`` and statuses from ``cases``."""
+    with Store(db_path(state_dir)) as store:
+        nodes = store.nodes()
+        file_paths = {node.path for node in nodes if node.kind == "file"}
+        node_ids = {node.id for node in nodes}
+        nodes_by_path: dict[str, list[Node]] = {}
+        for node in nodes:
+            nodes_by_path.setdefault(node.path, []).append(node)
+
+        coverage: dict[str, list[str]] = {}
+        if trace.is_file():
+            try:
+                raw = json.loads(trace.read_text("utf-8"))
+            except (OSError, ValueError):
+                raw = {}
+            if isinstance(raw, dict):
+                for nodeid, hits in raw.items():
+                    if not isinstance(nodeid, str) or not isinstance(hits, list):
+                        continue
+                    test_id = to_graph_test_id(nodeid)
+                    covered: set[str] = set()
+                    for hit in hits:
+                        if not isinstance(hit, (list, tuple)) or len(hit) != 2:
+                            continue
+                        filename, first_line = hit
+                        if not isinstance(filename, str) or not isinstance(first_line, int):
+                            continue
+                        relative = _normalise_frame(root, filename)
+                        if relative is None:
+                            continue
+                        mapped = _hit_node(nodes_by_path.get(relative, []), first_line)
+                        if mapped is None or mapped == test_id:
+                            continue
+                        covered.add(mapped)
+                    coverage[test_id] = sorted(covered)
+        if coverage:
+            store.replace_coverage(coverage)
+
+        finished_at = datetime.now(UTC).isoformat()
+        statuses: list[tuple[str, str, str, str]] = []
+        for case in cases:
+            test_id, _own_node = resolve_test_id(case.classname, case.name, file_paths, node_ids)
+            statuses.append((test_id, case.status, run_id, finished_at))
+        if statuses:
+            store.set_test_statuses(statuses)
+
+
 def _prune(state_dir: Path) -> None:
-    """Keep only the newest ``KEEP_RUNS`` JUnit reports and logs."""
+    """Keep only the newest ``KEEP_RUNS`` JUnit reports, logs and traces."""
     newest: dict[str, float] = {}
-    for pattern in ("junit-*.xml", "test-*.log"):
+    for pattern in ("junit-*.xml", "test-*.log", "trace-*.json"):
         for candidate in state_dir.glob(pattern):
             run_id = candidate.stem.split("-", 1)[-1]
             try:
@@ -154,7 +266,7 @@ def _prune(state_dir: Path) -> None:
                 continue
             newest[run_id] = max(newest.get(run_id, 0.0), stamp)
     for run_id in sorted(newest, key=lambda item: newest[item], reverse=True)[KEEP_RUNS:]:
-        for pattern in (f"junit-{run_id}.xml", f"test-{run_id}.log"):
+        for pattern in (f"junit-{run_id}.xml", f"test-{run_id}.log", f"trace-{run_id}.json"):
             target = state_dir / pattern
             try:
                 target.unlink()
@@ -196,7 +308,12 @@ class TestRunner:
         """Return the configured or detected adapter for this target."""
         return detect_adapter(self.root, self.config())
 
-    def run(self, trigger: str = "manual", run_id: str | None = None) -> RunSummary:
+    def run(
+        self,
+        trigger: str = "manual",
+        run_id: str | None = None,
+        selection: list[str] | None = None,
+    ) -> RunSummary:
         """Run the tests once and append the corresponding events."""
         identifier = run_id or uuid.uuid4().hex[:16]
         started = time.perf_counter()
@@ -216,16 +333,38 @@ class TestRunner:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         junit = self.state_dir / f"junit-{identifier}.xml"
         log = self.state_dir / f"test-{identifier}.log"
-        for stale in (junit, log):
+        trace = self.state_dir / f"trace-{identifier}.json"
+        for stale in (junit, log, trace):
             try:
                 stale.unlink()
             except OSError:
                 continue
 
-        command, extra_env = adapter.resolve(junit)
+        traced = adapter.name == "pytest" and _supports_tracing(adapter.python)
+        plugin_dir: Path | None = None
+        if traced:
+            plugin_dir = _install_plugin(self.state_dir)
+
+        command, extra_env = adapter.resolve(junit, self.root)
         env = dict(os.environ)
         env.update(extra_env)
         env["PYTHONDONTWRITEBYTECODE"] = "1"
+        if traced and plugin_dir is not None:
+            command.insert(command.index("pytest") + 1, "-p")
+            command.insert(command.index("pytest") + 2, "synapse_trace")
+            previous_path = env.get("PYTHONPATH")
+            env["PYTHONPATH"] = (
+                str(plugin_dir) + os.pathsep + previous_path if previous_path else str(plugin_dir)
+            )
+            env["SYNAPSE_TRACE_OUT"] = str(trace)
+
+        selected: list[str] | None = None
+        if selection and adapter.name == "pytest":
+            pytest_ids = [to_pytest_node_id(test_id) for test_id in selection]
+            if len(" ".join(pytest_ids)) > SELECTION_LIMIT:
+                pytest_ids = sorted({node_id.split("::", 1)[0] for node_id in pytest_ids})
+            command.extend(pytest_ids)
+            selected = list(selection)
 
         self._append(
             "test.run.started",
@@ -234,6 +373,8 @@ class TestRunner:
                 "trigger": trigger,
                 "adapter": adapter.name,
                 "command": command,
+                "selection": selected,
+                "traced": traced,
             },
         )
 
@@ -295,6 +436,9 @@ class TestRunner:
                 failures.append(payload)
                 self._append("test.result", payload)
 
+        if cases or trace.is_file():
+            _ingest(self.root, self.state_dir, trace, cases, identifier)
+
         summary = RunSummary(
             run_id=identifier,
             adapter=adapter.name,
@@ -303,6 +447,8 @@ class TestRunner:
             totals=totals,
             failures=failures,
             error=error,
+            traced=traced,
+            selection=selected,
         )
         self._append(
             "test.run.finished",
@@ -314,6 +460,20 @@ class TestRunner:
                 "duration_ms": duration_ms,
                 "totals": totals,
                 "error": error,
+            },
+        )
+        self._append(
+            "suspicion.updated",
+            {
+                "suspects": [
+                    {
+                        "node_id": suspect.node_id,
+                        "score": suspect.score,
+                        "failed": suspect.failed,
+                        "passed": suspect.passed,
+                    }
+                    for suspect in suspects(self.state_dir)
+                ]
             },
         )
         _prune(self.state_dir)

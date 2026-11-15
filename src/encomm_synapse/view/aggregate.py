@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Literal
 
+from encomm_synapse.analysis import suspect_scores
 from encomm_synapse.model import Edge, Node
 from encomm_synapse.paths import db_path
 from encomm_synapse.store import Store
@@ -129,6 +130,7 @@ def _compute(
     nodes: list[Node],
     edges: list[Edge],
     changed: dict[str, str],
+    scores: dict[str, float],
     seq: int,
 ) -> dict[str, Any]:
     scoped = [node for node in nodes if _in_scope(node.path, scope)]
@@ -141,6 +143,15 @@ def _compute(
         member = member_of.get(node.id)
         if member is not None:
             members.setdefault(member, []).append(node)
+
+    suspicion: dict[str, float] = {}
+    for node in scoped:
+        member = member_of.get(node.id)
+        if member is None:
+            continue
+        score = scores.get(node.id, 0.0)
+        if score > suspicion.get(member, 0.0):
+            suspicion[member] = score
 
     counts, external_in, external_out = _count_links(edges, member_of)
     degree = _degree(edges)
@@ -180,6 +191,7 @@ def _compute(
                 "external_in": external_in.get(member, 0),
                 "external_out": external_out.get(member, 0),
                 "changed_at": max(times) if times else None,
+                "suspicion": suspicion.get(member, 0.0),
             }
         )
     out_nodes.sort(key=lambda node: (node["layer"], node["sub"], node["id"]))
@@ -209,7 +221,7 @@ def _compute(
     }
 
 
-_CACHE: dict[tuple[str, str, str], tuple[int, dict[str, Any]]] = {}
+_CACHE: dict[tuple[str, str, str], tuple[int, int, dict[str, Any]]] = {}
 
 
 def clear_cache() -> None:
@@ -227,18 +239,21 @@ def build_view(state_dir: Path, level: str, scope: str = "") -> dict[str, Any]:
     with Store(db) as store:
         indexed = store.latest_event("graph.indexed")
         index_seq = indexed.seq if indexed is not None else 0
+        updated = store.latest_event("suspicion.updated")
+        suspect_seq = updated.seq if updated is not None else 0
         seq = store.latest_seq()
         cached = _CACHE.get(key)
-        if cached is not None and cached[0] == index_seq:
-            cached[1]["seq"] = seq
-            return cached[1]
+        if cached is not None and cached[0] == index_seq and cached[1] == suspect_seq:
+            cached[2]["seq"] = seq
+            return cached[2]
         view = _compute(
             level,
             cleaned,
             store.nodes(),
             store.edges(),
             _recent_changes(store),
+            suspect_scores(state_dir),
             seq,
         )
-        _CACHE[key] = (index_seq, view)
+        _CACHE[key] = (index_seq, suspect_seq, view)
         return view

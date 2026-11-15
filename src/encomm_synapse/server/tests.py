@@ -11,10 +11,12 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
+from encomm_synapse.analysis import select_tests
 from encomm_synapse.paths import db_path
 from encomm_synapse.runner.adapters import (
     Adapter,
     TestConfig,
+    auto_run_enabled,
     detect_adapter,
     load_config,
     save_config,
@@ -23,6 +25,7 @@ from encomm_synapse.runner.run import TestRunner
 from encomm_synapse.store import Store
 
 AUTO_RUN_DELAY_S = 2.0
+MAX_AUTO_TESTS = 300
 
 
 class RunBusy(Exception):
@@ -46,14 +49,18 @@ class UpdateConfig(BaseModel):
 class TestService:
     """Owns the single background run of one project and its auto-run debounce."""
 
+    __test__ = False
+
     def __init__(self, root: Path, state_dir: Path) -> None:
         self.root = root.resolve()
         self.state_dir = state_dir
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._run_id: str | None = None
+        self._selection: list[str] | None = None
         self._timer: threading.Timer | None = None
         self._pending_after = False
+        self._pending_ids: set[str] = set()
 
     # -- configuration ---------------------------------------------------
 
@@ -69,6 +76,10 @@ class TestService:
         """Return the adapter that a run started now would use."""
         return detect_adapter(self.root, self.config())
 
+    def auto_run(self) -> bool:
+        """Return the effective auto-run flag for this project."""
+        return auto_run_enabled(self.config(), self.adapter())
+
     # -- status and results ----------------------------------------------
 
     def status(self) -> dict[str, Any]:
@@ -76,14 +87,20 @@ class TestService:
         with self._lock:
             running = self._thread is not None and self._thread.is_alive()
             run_id = self._run_id if running else None
+            selection = list(self._selection) if running and self._selection else None
         config = self.config()
         adapter = self.adapter()
+        with Store(db_path(self.state_dir)) as store:
+            coverage_tests, coverage_nodes = store.coverage_counts()
         return {
             "running": running,
             "run_id": run_id,
             "adapter": adapter.name if adapter is not None else None,
             "command": list(adapter.command) if adapter is not None else None,
-            "auto_run": config.auto_run,
+            "auto_run": auto_run_enabled(config, adapter),
+            "selection": selection,
+            "coverage_tests": coverage_tests,
+            "coverage_nodes": coverage_nodes,
             "last_run": self.last_run(),
         }
 
@@ -110,7 +127,7 @@ class TestService:
 
     # -- runs ------------------------------------------------------------
 
-    def start(self, trigger: str = "manual") -> str:
+    def start(self, trigger: str = "manual", selection: list[str] | None = None) -> str:
         """Start one background run and return its id."""
         adapter = self.adapter()
         if adapter is None:
@@ -119,44 +136,44 @@ class TestService:
             if self._thread is not None and self._thread.is_alive():
                 raise RunBusy("a test run is already active")
             run_id = uuid.uuid4().hex[:16]
+            chosen = list(selection) if selection else None
             thread = threading.Thread(
                 target=self._work,
-                args=(trigger, run_id),
+                args=(trigger, run_id, chosen),
                 name=f"synapse-tests-{run_id}",
                 daemon=True,
             )
             self._thread = thread
             self._run_id = run_id
+            self._selection = chosen
             thread.start()
         return run_id
 
-    def _work(self, trigger: str, run_id: str) -> None:
+    def _work(self, trigger: str, run_id: str, selection: list[str] | None) -> None:
         pending = False
         try:
-            TestRunner(self.root, self.state_dir).run(trigger=trigger, run_id=run_id)
+            TestRunner(self.root, self.state_dir).run(
+                trigger=trigger, run_id=run_id, selection=selection
+            )
         finally:
             with self._lock:
                 self._thread = None
                 self._run_id = None
+                self._selection = None
                 pending = self._pending_after
                 self._pending_after = False
-        if pending and self.config().auto_run:
-            self._launch_auto()
-
-    def _launch_auto(self) -> None:
-        try:
-            self.start(trigger="auto")
-        except (NoAdapter, RunBusy):
-            with self._lock:
-                self._pending_after = True
+        if pending and self.auto_run():
+            self._auto_run_now()
 
     # -- auto-run --------------------------------------------------------
 
-    def notify_change(self) -> None:
+    def notify_change(self, changed: list[str] | None = None) -> None:
         """Schedule an automatic run two seconds after the last watched change."""
-        if not self.config().auto_run:
+        if not self.auto_run():
             return
         with self._lock:
+            if changed:
+                self._pending_ids.update(changed)
             if self._timer is not None:
                 self._timer.cancel()
             timer = threading.Timer(AUTO_RUN_DELAY_S, self._auto_fire)
@@ -170,15 +187,51 @@ class TestService:
             busy = self._thread is not None and self._thread.is_alive()
             if busy:
                 self._pending_after = True
-        if busy or not self.config().auto_run:
+                return
+        self._auto_run_now()
+
+    def _auto_run_now(self) -> None:
+        if not self.auto_run():
+            with self._lock:
+                self._pending_ids.clear()
             return
-        self._launch_auto()
+        with self._lock:
+            changed = sorted(self._pending_ids)
+            self._pending_ids.clear()
+        if not changed:
+            return
+        selection = select_tests(self.state_dir, changed)
+        if len(selection.test_ids) > MAX_AUTO_TESTS:
+            self._append(
+                "test.selection.skipped",
+                {
+                    "count": len(selection.test_ids),
+                    "source": selection.source,
+                    "reason": "too many tests; run manually",
+                },
+            )
+            return
+        if not selection.test_ids:
+            return
+        try:
+            self.start(trigger="auto", selection=selection.test_ids)
+        except NoAdapter:
+            return
+        except RunBusy:
+            with self._lock:
+                self._pending_ids.update(changed)
+                self._pending_after = True
+
+    def _append(self, event_type: str, payload: dict[str, Any]) -> None:
+        with Store(db_path(self.state_dir)) as store:
+            store.append_event(event_type, payload)
 
     def stop(self) -> None:
         """Cancel a pending auto-run timer; a running run is left to finish."""
         with self._lock:
             timer, self._timer = self._timer, None
             self._pending_after = False
+            self._pending_ids.clear()
         if timer is not None:
             timer.cancel()
 
@@ -196,9 +249,10 @@ def install_test_api(app: FastAPI, service: TestService) -> None:
     """Register the four test endpoints on ``app`` (also under a hub mount)."""
 
     @app.post("/api/tests/run")
-    def run_tests() -> JSONResponse:
+    def run_tests(trigger: str = "manual") -> JSONResponse:
+        choice = "map" if trigger == "map" else "manual"
         try:
-            run_id = service.start("manual")
+            run_id = service.start(choice)
         except NoAdapter as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except RunBusy as exc:

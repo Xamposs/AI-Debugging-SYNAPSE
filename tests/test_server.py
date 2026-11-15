@@ -14,6 +14,8 @@ from fastapi.testclient import TestClient
 
 import encomm_synapse
 from encomm_synapse.graph.indexer import Indexer
+from encomm_synapse.live import LiveIndexer
+from encomm_synapse.model import NodeChange
 from encomm_synapse.paths import db_path
 from encomm_synapse.server.app import create_app
 from encomm_synapse.store import Store
@@ -176,3 +178,48 @@ def test_tests_config_round_trip(repo: tuple[Path, Path]) -> None:
         cleared = client.put("/api/tests/config", json={"command": None, "auto_run": False})
         assert cleared.json()["adapter"] == "pytest"
         assert cleared.json()["auto_run"] is False
+
+
+def test_auto_run_after_change_runs_only_the_selection(tmp_path: Path) -> None:
+    root = tmp_path / "work" / "py_failing"
+    shutil.copytree(FIXTURES / "py_failing", root)
+    state = tmp_path / "state"
+    Indexer(root, state).index()
+    live = LiveIndexer(root, state)
+
+    with TestClient(create_app(root, state, live)) as client:
+        assert client.get("/api/tests/status").json()["auto_run"] is True
+        handler = live.on_changes
+        assert handler is not None
+        handler(
+            [
+                NodeChange(
+                    id="calc/api.py::average",
+                    change="modified",
+                    kind="function",
+                    path="calc/api.py",
+                )
+            ]
+        )
+        deadline = time.monotonic() + 30
+        started: list[dict[str, object]] = []
+        finished: list[dict[str, object]] = []
+        while time.monotonic() < deadline and not finished:
+            with Store(db_path(state)) as store:
+                events = store.events_since(0)
+            started = [event.payload for event in events if event.type == "test.run.started"]
+            finished = [event.payload for event in events if event.type == "test.run.finished"]
+            if not finished:
+                time.sleep(0.2)
+
+    assert started, "the auto run never started"
+    assert started[-1]["trigger"] == "auto"
+    assert started[-1]["selection"] == ["tests/test_calc.py::test_average"]
+    assert finished, "the auto run never finished"
+    assert finished[-1]["totals"] == {
+        "tests": 1,
+        "passed": 1,
+        "failed": 0,
+        "errors": 0,
+        "skipped": 0,
+    }

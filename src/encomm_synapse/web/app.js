@@ -14,6 +14,8 @@ const KIND_COLORS = {
 const OTHER_COLOR = "#fbbf24";
 const CHANGED_COLOR = "#60a5fa";
 const FAILURE_COLOR = "#f87171";
+const HEAT_AMBER = "#fbbf24";
+const HEAT_RED = "#ef4444";
 const GOLD = "232, 194, 122";
 const BLUE = "96, 165, 250";
 const RED = "248, 113, 113";
@@ -65,7 +67,11 @@ const state = {
     failures: [],
     failuresRun: null,
     selected: null,
+    selection: null,
+    coverageTests: 0,
+    coverageNodes: 0,
   },
+  suspects: [],
   nodePaths: new Map(),
   lastFailureDraw: 0,
 };
@@ -81,9 +87,12 @@ const card = document.getElementById("card");
 const detail = document.getElementById("detail");
 const feedBody = document.getElementById("feed-body");
 const failuresBody = document.getElementById("failures-body");
+const suspectsBody = document.getElementById("suspects-body");
 const testPill = document.getElementById("test-pill");
 const testRun = document.getElementById("test-run");
+const testMap = document.getElementById("test-map");
 const testAuto = document.getElementById("test-auto");
+const coverageLabel = document.getElementById("coverage");
 
 let width = 1;
 let height = 1;
@@ -436,6 +445,21 @@ function drawNodes(view, geo, now, touched) {
     ctx.globalAlpha = dim ? 0.15 : 1;
     let color = nodeColor(node, now);
     if (touched && touched.has(node.id)) color = blend(color, FAILURE_COLOR, 0.45);
+    const score = Number(node.suspicion) || 0;
+    if (score > 0 && !dim) {
+      const weight = Math.min(1, score);
+      const heat = blend(HEAT_AMBER, HEAT_RED, weight);
+      const radius = geom.r + 9 + weight * 16;
+      ctx.fillStyle = withAlpha(heat, 0.1 + 0.16 * weight);
+      ctx.beginPath();
+      ctx.arc(geom.x, geom.y, radius, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = withAlpha(heat, 0.35 + 0.4 * weight);
+      ctx.lineWidth = 1.4 / state.zoom;
+      ctx.beginPath();
+      ctx.arc(geom.x, geom.y, radius, 0, Math.PI * 2);
+      ctx.stroke();
+    }
     ctx.fillStyle = withAlpha(color, 0.13);
     ctx.beginPath();
     ctx.arc(geom.x, geom.y, geom.r + 7, 0, Math.PI * 2);
@@ -562,12 +586,16 @@ function drawFailurePath(view, geo, now) {
   ctx.arc(last.x, last.y, last.r + 8 + phase * 24, 0, Math.PI * 2);
   ctx.stroke();
 
-  const label = failure.name || failure.test_id;
-  ctx.textAlign = "left";
-  ctx.textBaseline = "middle";
+  const failingId =
+    failure.failure_path && failure.failure_path.length > 0
+      ? failure.failure_path[failure.failure_path.length - 1]
+      : failure.test_id;
+  const label = symbolName(failingId) || failure.name || failure.test_id;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "top";
   ctx.font = `700 ${11 / state.zoom}px ui-monospace, Consolas, monospace`;
   ctx.fillStyle = `rgba(${RED}, .95)`;
-  ctx.fillText(label, last.x + (last.r + 10) / state.zoom, last.y);
+  ctx.fillText(label, last.x, last.y + (last.r + 10) / state.zoom);
 }
 
 // ---------------------------------------------------------------------------
@@ -974,9 +1002,28 @@ function addFeedRow(seq, timestamp, change) {
   renderFeed();
 }
 
+function addNoticeRow(seq, timestamp, text) {
+  const key = `${seq}:notice:${text}`;
+  if (state.feedKeys.has(key)) return;
+  const stamp = Date.parse(timestamp);
+  state.feedKeys.add(key);
+  state.feed.push({ seq, stamp: Number.isNaN(stamp) ? Date.now() : stamp, notice: text });
+  state.feed.sort((a, b) => b.seq - a.seq);
+  if (state.feed.length > MAX_FEED) state.feed.splice(MAX_FEED);
+  renderFeed();
+}
+
 function renderFeed() {
   feedBody.replaceChildren();
   for (const row of state.feed) {
+    if (row.notice) {
+      const notice = element("div", "feed-row notice");
+      notice.append(element("span", "time", `${formatTime(row.stamp)} · `));
+      notice.append(element("span", "what", "tests"));
+      notice.append(document.createTextNode(` · ${row.notice}`));
+      feedBody.append(notice);
+      continue;
+    }
     const button = document.createElement("button");
     button.type = "button";
     button.className = `feed-row${row.change.change === "removed" ? " removed" : ""}`;
@@ -1003,6 +1050,66 @@ function firstLine(text) {
   if (!text) return "";
   const line = String(text).split("\n")[0].trim();
   return line;
+}
+
+function symbolName(id) {
+  const parts = String(id || "").split("::");
+  const tail = parts[parts.length - 1] || "";
+  return tail.split(".").pop() || "";
+}
+
+function renderSuspects() {
+  suspectsBody.replaceChildren();
+  if (state.suspects.length === 0) {
+    suspectsBody.append(element("div", "meta", "no suspects"));
+  }
+  for (const suspect of state.suspects) {
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = "suspect-row";
+    row.title = suspect.node_id;
+    const score = Number(suspect.score) || 0;
+    row.append(element("span", "score", score.toFixed(3)));
+    row.append(element("span", "sym", symbolName(suspect.node_id) || suspect.node_id));
+    const bar = element("span", "bar");
+    bar.style.width = `${Math.max(3, Math.min(100, score * 100))}%`;
+    row.append(bar);
+    row.append(
+      element(
+        "span",
+        "counts",
+        `${fmt(suspect.failed || 0)} failed / ${fmt(suspect.passed || 0)} passed`,
+      ),
+    );
+    row.addEventListener("click", () => {
+      openSuspect(suspect.node_id);
+    });
+    suspectsBody.append(row);
+  }
+  setText("suspect-count", state.suspects.length);
+  setText("legend-suspects", state.suspects.length);
+}
+
+async function loadSuspects() {
+  try {
+    const response = await fetch("api/suspects?limit=10");
+    if (!response.ok) return;
+    const suspects = await response.json();
+    state.suspects = Array.isArray(suspects) ? suspects.slice(0, 10) : [];
+    renderSuspects();
+  } catch (error) {
+    console.error("suspects request failed", error);
+  }
+}
+
+async function openSuspect(nodeId) {
+  const filePath = state.nodePaths.get(nodeId) || String(nodeId).split("::")[0];
+  if (state.level === "symbols" && state.scope === filePath) {
+    openDetail(nodeId);
+    return;
+  }
+  state.pendingSelect = nodeId;
+  await navigate("symbols", filePath, true);
 }
 
 function renderFailures() {
@@ -1040,7 +1147,11 @@ function renderTests() {
   let text = "tests · ready";
   let className = "testpill";
   if (state.tests.running) {
-    text = "tests · running…";
+    if (state.tests.selection && state.tests.selection.length > 0) {
+      text = `auto · ${fmt(state.tests.selection.length)} tests`;
+    } else {
+      text = "tests · running…";
+    }
     className += " running";
   } else if (last) {
     const totals = last.totals || {};
@@ -1059,8 +1170,10 @@ function renderTests() {
   testPill.textContent = text;
   testPill.className = className;
   testRun.disabled = state.tests.running;
+  testMap.disabled = state.tests.running;
   testAuto.classList.toggle("on", state.tests.autoRun);
   testAuto.setAttribute("aria-pressed", String(state.tests.autoRun));
+  coverageLabel.textContent = `coverage ${fmt(state.tests.coverageTests)} tests`;
   updateStats();
 }
 
@@ -1090,6 +1203,9 @@ function applyStatus(status) {
   state.tests.adapter = status.adapter || null;
   state.tests.autoRun = Boolean(status.auto_run);
   state.tests.lastRun = status.last_run || null;
+  state.tests.selection = Array.isArray(status.selection) ? status.selection : null;
+  state.tests.coverageTests = Number(status.coverage_tests) || 0;
+  state.tests.coverageNodes = Number(status.coverage_nodes) || 0;
   renderTests();
   if (state.tests.running) scheduleTestPoll();
   if (state.tests.lastRun && state.tests.failuresRun !== state.tests.lastRun.run_id) {
@@ -1122,15 +1238,18 @@ async function refreshStatus() {
 
 async function loadTests() {
   await refreshStatus();
+  await loadSuspects();
   if (!state.tests.lastRun) renderFailures();
 }
 
-async function runTests() {
+async function startRun(trigger) {
   if (state.tests.running) return;
+  const query = trigger === "map" ? "?trigger=map" : "";
   try {
-    const response = await fetch("api/tests/run", { method: "POST" });
+    const response = await fetch(`api/tests/run${query}`, { method: "POST" });
     if (response.status === 202) {
       state.tests.running = true;
+      state.tests.selection = null;
       state.tests.failures = [];
       state.tests.failuresRun = null;
       state.tests.selected = null;
@@ -1152,6 +1271,14 @@ async function runTests() {
   } catch (error) {
     console.error("test run request failed", error);
   }
+}
+
+async function runTests() {
+  await startRun("manual");
+}
+
+async function mapTests() {
+  await startRun("map");
 }
 
 async function toggleAuto() {
@@ -1225,10 +1352,29 @@ function handleEvent(event) {
   }
   if (event.type === "test.run.finished") {
     state.tests.running = false;
+    state.tests.selection = null;
     state.tests.lastRun = event.payload || null;
     renderTests();
     const finishedRun = event.payload ? event.payload.run_id : null;
     loadFailures(finishedRun);
+    return;
+  }
+  if (event.type === "suspicion.updated") {
+    const ranked = event.payload && Array.isArray(event.payload.suspects)
+      ? event.payload.suspects
+      : [];
+    state.suspects = ranked.slice(0, 10);
+    renderSuspects();
+    loadView(true);
+    return;
+  }
+  if (event.type === "test.selection.skipped") {
+    const payload = event.payload || {};
+    addNoticeRow(
+      event.seq,
+      event.ts,
+      `selection skipped · ${fmt(payload.count || 0)} tests (${payload.source || "none"})`,
+    );
     return;
   }
   if (event.type !== "node.changed") return;
@@ -1430,8 +1576,17 @@ document.getElementById("failures-toggle").addEventListener("click", () => {
   document.getElementById("failures-toggle").setAttribute("aria-expanded", String(!collapsed));
 });
 
+document.getElementById("suspects-toggle").addEventListener("click", () => {
+  const collapsed = suspectsBody.classList.toggle("collapsed");
+  document.getElementById("suspects-toggle").setAttribute("aria-expanded", String(!collapsed));
+});
+
 testRun.addEventListener("click", () => {
   runTests();
+});
+
+testMap.addEventListener("click", () => {
+  mapTests();
 });
 
 testAuto.addEventListener("click", () => {

@@ -121,7 +121,9 @@ def create_hub_app(
             live = LiveIndexer(Path(runtime.project.path), runtime.state_dir)
             service = services.get(runtime.project.id)
             if service is not None:
-                live.on_changes = lambda _changes: service.notify_change()
+                live.on_changes = lambda changes, service=service: service.notify_change(
+                    [change.id for change in changes if change.change in ("added", "modified")]
+                )
             runtime.live = live
             live.start()
 

@@ -13,6 +13,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 import encomm_synapse
+from encomm_synapse.analysis import suspects
 from encomm_synapse.live import LiveIndexer
 from encomm_synapse.model import Edge, Node, NodeChange
 from encomm_synapse.paths import db_path
@@ -87,7 +88,9 @@ def create_app(
         def notify_tests(changes: list[NodeChange]) -> None:
             if previous is not None:
                 previous(changes)
-            service.notify_change()
+            service.notify_change(
+                [change.id for change in changes if change.change in ("added", "modified")]
+            )
 
         live.on_changes = notify_tests
 
@@ -138,6 +141,18 @@ def create_app(
     @app.get("/api/view")
     def view(level: ViewLevel = "packages", scope: str = "") -> dict[str, Any]:
         return build_view(state_dir, level, scope)
+
+    @app.get("/api/suspects")
+    def suspect_list(limit: int = 20) -> list[dict[str, Any]]:
+        return [
+            {
+                "node_id": suspect.node_id,
+                "score": suspect.score,
+                "failed": suspect.failed,
+                "passed": suspect.passed,
+            }
+            for suspect in suspects(state_dir, limit=max(1, limit))
+        ]
 
     @app.get("/api/node/{node_id:path}")
     def node_detail(node_id: str) -> dict[str, Any]:

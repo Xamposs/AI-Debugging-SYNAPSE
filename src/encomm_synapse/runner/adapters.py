@@ -22,7 +22,7 @@ class TestConfig:
     __test__ = False
 
     command: list[str] | None = None
-    auto_run: bool = False
+    auto_run: bool | None = None
     timeout_s: float = DEFAULT_TIMEOUT_S
 
 
@@ -35,11 +35,15 @@ class Adapter:
     python: str
     env: dict[str, str] = field(default_factory=dict)
 
-    def resolve(self, junit: Path) -> tuple[list[str], dict[str, str]]:
-        """Substitute ``{junit}`` and ``{python}`` in the command."""
+    def resolve(self, junit: Path, root: Path | None = None) -> tuple[list[str], dict[str, str]]:
+        """Substitute ``{junit}``, ``{python}`` and ``{root}`` in the command."""
         text = str(junit)
+        root_text = str(root) if root is not None else ""
         args = [
-            arg.replace("{junit}", text).replace("{python}", self.python) for arg in self.command
+            arg.replace("{junit}", text)
+            .replace("{python}", self.python)
+            .replace("{root}", root_text)
+            for arg in self.command
         ]
         return args, dict(self.env)
 
@@ -64,13 +68,20 @@ def load_config(state_dir: Path) -> TestConfig:
         command = [item for item in value if isinstance(item, str)]
 
     auto = raw.get("auto_run")
-    auto_run = auto if isinstance(auto, bool) else False
+    auto_run = auto if isinstance(auto, bool) else None
 
     timeout = raw.get("timeout_s")
     timeout_s = (
         float(timeout) if isinstance(timeout, (int, float)) and timeout > 0 else (DEFAULT_TIMEOUT_S)
     )
     return TestConfig(command=command, auto_run=auto_run, timeout_s=timeout_s)
+
+
+def auto_run_enabled(config: TestConfig, adapter: Adapter | None) -> bool:
+    """Return the effective auto-run flag: explicit config wins, else on with an adapter."""
+    if config.auto_run is not None:
+        return config.auto_run
+    return adapter is not None
 
 
 def save_config(state_dir: Path, config: TestConfig) -> None:
@@ -135,6 +146,7 @@ def detect_adapter(root: Path, config: TestConfig) -> Adapter | None:
                 "-p",
                 "no:cacheprovider",
                 "-q",
+                "--rootdir={root}",
                 "--junitxml={junit}",
             ),
             python=python,

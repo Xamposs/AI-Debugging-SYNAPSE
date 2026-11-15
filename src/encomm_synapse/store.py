@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import sqlite3
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -14,7 +14,7 @@ from typing import Any, Self, cast
 
 from encomm_synapse.model import Edge, EdgeKind, Event, Node, NodeKind
 
-SCHEMA_VERSION = "2"
+SCHEMA_VERSION = "3"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -73,6 +73,21 @@ CREATE TABLE IF NOT EXISTS events (
     ts TEXT NOT NULL,
     type TEXT NOT NULL,
     payload TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS test_coverage (
+    test_id TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    PRIMARY KEY (test_id, node_id)
+);
+
+CREATE INDEX IF NOT EXISTS test_coverage_node ON test_coverage(node_id);
+
+CREATE TABLE IF NOT EXISTS test_status (
+    test_id TEXT PRIMARY KEY,
+    status TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    finished_at TEXT NOT NULL
 );
 """
 
@@ -404,3 +419,54 @@ class Store:
             raise RuntimeError("SQLite did not assign an event sequence number")
         conn.commit()
         return Event(seq=seq, ts=ts, type=type, payload=payload)
+
+    # -- test coverage and status ---------------------------------------
+
+    def replace_coverage(self, coverage: Mapping[str, Iterable[str]]) -> None:
+        """Replace the coverage rows of every test in ``coverage``."""
+        conn = self._db()
+        conn.executemany(
+            "DELETE FROM test_coverage WHERE test_id = ?", [(test_id,) for test_id in coverage]
+        )
+        conn.executemany(
+            "INSERT OR IGNORE INTO test_coverage (test_id, node_id) VALUES (?, ?)",
+            [
+                (test_id, node_id)
+                for test_id, node_ids in coverage.items()
+                for node_id in sorted(set(node_ids))
+            ],
+        )
+        conn.commit()
+
+    def coverage_by_node(self) -> dict[str, set[str]]:
+        """Return covered node id -> ids of the tests that cover it."""
+        rows = self._db().execute("SELECT test_id, node_id FROM test_coverage")
+        coverage: dict[str, set[str]] = {}
+        for row in rows:
+            coverage.setdefault(row["node_id"], set()).add(row["test_id"])
+        return coverage
+
+    def coverage_counts(self) -> tuple[int, int]:
+        """Return ``(tests with coverage rows, distinct covered nodes)``."""
+        row = (
+            self._db()
+            .execute("SELECT COUNT(DISTINCT test_id), COUNT(DISTINCT node_id) FROM test_coverage")
+            .fetchone()
+        )
+        return int(row[0]), int(row[1])
+
+    def set_test_statuses(self, rows: Iterable[tuple[str, str, str, str]]) -> None:
+        """Upsert ``(test_id, status, run_id, finished_at)`` rows in one transaction."""
+        self._db().executemany(
+            "INSERT INTO test_status (test_id, status, run_id, finished_at)"
+            " VALUES (?, ?, ?, ?)"
+            " ON CONFLICT(test_id) DO UPDATE SET status = excluded.status,"
+            " run_id = excluded.run_id, finished_at = excluded.finished_at",
+            list(rows),
+        )
+        self._db().commit()
+
+    def test_statuses(self) -> dict[str, str]:
+        """Return test id -> latest status."""
+        rows = self._db().execute("SELECT test_id, status FROM test_status")
+        return {row["test_id"]: row["status"] for row in rows}
