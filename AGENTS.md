@@ -11,9 +11,14 @@ change, test, failure and suspiciousness signals. Architecture: `docs/decisions/
 
 1. **The target repository is read-only.** SYNAPSE never creates, modifies or deletes a file
    inside the repository it observes. All state goes to the per-target state directory
-   (ADR-001 D1). Test runs it starts must redirect their artifacts there as well.
-2. **No network at runtime.** The only command allowed to download anything is
-   `synapse grammars fetch`. The server binds to `127.0.0.1` only. The UI loads no CDN.
+   (ADR-001 D1). Test runs it starts must redirect their artifacts there as well. Toolchains
+   that write build output into the source tree (Maven, Gradle, CMake, ...) run in a shadow
+   copy or an out-of-source build directory under the state directory. Patches proposed by
+   LLMs are applied and verified only in such copies; SYNAPSE never applies them to the target.
+2. **No network at runtime, with one exception.** `synapse grammars fetch` may download
+   grammars. LLM requests may go only to endpoints the user configured, and only when a
+   diagnosis is requested (or auto-diagnosis is switched on). API keys never enter a repository,
+   a log, an event or a report. The server binds to `127.0.0.1` only. The UI loads no CDN.
 3. **Windows is first-class.** Use `pathlib`. Node identities always use POSIX relative
    paths. `subprocess` with argument lists, never `shell=True`. No POSIX-only APIs.
 4. **Events are append-only.** Never update or delete a row in `events`. The UI state is a

@@ -33,7 +33,7 @@ Work through this workflow before you edit:
 
 1. `synapse_failures` — the tests that are failing now, with the failing location
    (`path:start-end`) and the failure path from the test to the failing point.
-2. `synapse_suspects` — the code ranked by Ochiai suspiciousness. Start with rank 1.
+2. `synapse_suspects` — code ranked by Ochiai, then failure-path proximity. Start with rank 1.
 3. `synapse_node` on a suspect — the source, its location and its direct callers/callees.
    Use `synapse_callers` / `synapse_callees` with `depth` to walk further.
 4. Edit the code.
@@ -160,6 +160,7 @@ def _suspects(state_dir: Path, limit: int) -> dict[str, Any]:
             {
                 "node_id": suspect.node_id,
                 "score": suspect.score,
+                "proximity": suspect.proximity,
                 "failed": suspect.failed,
                 "passed": suspect.passed,
                 "location": location_of(node) if node is not None else None,
@@ -275,10 +276,10 @@ def create_mcp_server(root: Path, state_dir: Path) -> MCPServer[Any]:
 
     @server.tool()
     def synapse_suspects(limit: int = 10) -> dict[str, Any]:
-        """Rank the code by how likely it is to be wrong (Ochiai over test × node cover).
+        """Rank code by Ochiai score, breaking ties by proximity to the failing point.
 
         Use it after `synapse_failures`: the first entries are the best places to look.
-        Each suspect carries its node id, score, failed/passed test counts and location.
+        Each suspect carries its node id, score, proximity, test counts and location.
         """
         return _suspects(state_dir, limit)
 

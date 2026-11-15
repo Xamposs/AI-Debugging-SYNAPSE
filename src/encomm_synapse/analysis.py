@@ -30,12 +30,13 @@ class Selection:
 
 @dataclass(frozen=True)
 class Suspect:
-    """One node ranked by the Ochiai suspiciousness score."""
+    """One node ranked by Ochiai score and failure-path proximity."""
 
     node_id: str
     score: float
     failed: int
     passed: int
+    proximity: float
 
 
 @dataclass(frozen=True)
@@ -206,12 +207,33 @@ def suspect_scores(state_dir: Path) -> dict[str, float]:
     return {suspect.node_id: suspect.score for suspect in suspects(state_dir, limit=10**9)}
 
 
+def failure_proximities(failures: list[dict[str, Any]]) -> dict[str, float]:
+    """Return each path node's maximum rounded proximity to a failing point."""
+    proximity: dict[str, float] = {}
+    for failure in failures:
+        path = failure.get("failure_path")
+        if not isinstance(path, list):
+            continue
+        for distance, node_id in enumerate(reversed(path)):
+            if isinstance(node_id, str):
+                value = round(1 / (1 + distance), SCORE_DIGITS)
+                proximity[node_id] = max(proximity.get(node_id, 0.0), value)
+    return proximity
+
+
+def combined_key(score: float, proximity: float) -> tuple[float, float]:
+    """Return the shared, ascending-quality key for display and benchmark ranks."""
+    return score, proximity
+
+
 def suspects(state_dir: Path, limit: int = 20) -> list[Suspect]:
-    """Rank non-test, non-file nodes by Ochiai suspiciousness."""
+    """Rank non-test, non-file nodes by Ochiai, then current failure proximity."""
     with Store(db_path(state_dir)) as store:
         nodes = {node.id: node for node in store.nodes()}
         coverage = store.coverage_by_node()
         statuses = store.test_statuses()
+
+    proximity = failure_proximities(current_test_state(state_dir).failures)
 
     files = {node.path for node in nodes.values() if node.kind == "file"}
     statuses = {
@@ -231,6 +253,19 @@ def suspects(state_dir: Path, limit: int = 20) -> list[Suspect]:
             continue
         score = round(failed / math.sqrt(failing_total * (failed + passed)), SCORE_DIGITS)
         if score > 0:
-            ranked.append(Suspect(node_id=node_id, score=score, failed=failed, passed=passed))
-    ranked.sort(key=lambda suspect: (-suspect.score, suspect.node_id))
+            ranked.append(
+                Suspect(
+                    node_id=node_id,
+                    score=score,
+                    failed=failed,
+                    passed=passed,
+                    proximity=proximity.get(node_id, 0.0),
+                )
+            )
+
+    def order(suspect: Suspect) -> tuple[float, float, str]:
+        score, near = combined_key(suspect.score, suspect.proximity)
+        return -score, -near, suspect.node_id
+
+    ranked.sort(key=order)
     return ranked[:limit]

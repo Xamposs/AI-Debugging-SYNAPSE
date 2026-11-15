@@ -15,7 +15,13 @@ from dataclasses import asdict, dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, cast
 
-from encomm_synapse.analysis import is_test_node, suspects
+from encomm_synapse.analysis import (
+    combined_key,
+    current_test_state,
+    failure_proximities,
+    is_test_node,
+    suspects,
+)
 from encomm_synapse.graph.indexer import SKIP_DIRS, Indexer
 from encomm_synapse.model import Node
 from encomm_synapse.paths import db_path
@@ -64,6 +70,8 @@ class BenchReport:
     baseline_totals: dict[str, int]
     mutants: list[MutantResult]
     summary: dict[str, int]
+    include_uncovered: bool = False
+    uncovered_dropped: int = 0
 
 
 OPPOSITES: dict[type[ast.AST], type[ast.AST]] = {
@@ -170,12 +178,7 @@ def _ranks(
     state: Path, node_id: str, failures: list[dict[str, Any]]
 ) -> tuple[int | None, int | None, bool]:
     scores = {item.node_id: item.score for item in suspects(state, limit=10**9)}
-    proximity: dict[str, float] = {}
-    for failure in failures:
-        path = failure.get("failure_path") or []
-        for distance, item in enumerate(reversed(path)):
-            if isinstance(item, str):
-                proximity[item] = max(proximity.get(item, 0), 1 / (1 + distance))
+    proximity = failure_proximities(current_test_state(state).failures)
     with Store(db_path(state)) as store:
         candidates = {
             node.id for node in store.nodes() if node.kind != "file" and not is_test_node(node)
@@ -186,18 +189,18 @@ def _ranks(
         if score
         else None
     )
-    key = (score, proximity.get(node_id, 0.0))
+    key = combined_key(score, proximity.get(node_id, 0.0))
     combined = (
         1
         + sum(
-            (scores.get(item, 0.0), proximity.get(item, 0.0)) >= key
+            combined_key(scores.get(item, 0.0), proximity.get(item, 0.0)) >= key
             for item in candidates
             if item != node_id
         )
         if key != (0.0, 0.0) and node_id in candidates
         else None
     )
-    return ochiai, combined, node_id in proximity
+    return ochiai, combined, node_id in failure_proximities(failures)
 
 
 def _summary(mutants: list[MutantResult]) -> dict[str, int]:
@@ -242,12 +245,23 @@ def _write_reports(report: BenchReport) -> None:
         "bench_id": report.bench_id,
         "baseline_totals": report.baseline_totals,
         "summary": report.summary,
+        "include_uncovered": report.include_uncovered,
+        "uncovered_dropped": report.uncovered_dropped,
         "mutants": [asdict(item) for item in report.mutants],
     }
     (report.report_dir / "report.json").write_text(
         json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n"
     )
-    rows = ["# Mutation benchmark", "", "## Summary", ""]
+    mode = "including uncovered" if report.include_uncovered else "covered only"
+    rows = [
+        "# Mutation benchmark",
+        "",
+        f"Sampling mode: {mode}",
+        f"Uncovered sites dropped: {report.uncovered_dropped}",
+        "",
+        "## Summary",
+        "",
+    ]
     rows.extend(f"- {line}" for line in summary_lines(report.summary))
     rows.extend(
         [
@@ -299,6 +313,7 @@ def run_benchmark(
     seed: int = 0,
     scope: str | None = None,
     test_paths: Sequence[str] = (),
+    include_uncovered: bool = False,
 ) -> BenchReport:
     """Benchmark mutations in a temporary project copy; never alter the observed target."""
     root = root.resolve()
@@ -348,6 +363,11 @@ def run_benchmark(
             if test_id in passing:
                 covers[node_id].add(test_id)
         sites = _sites(copied, nodes, scope)
+        uncovered_dropped = 0
+        if not include_uncovered:
+            covered_sites = [site for site in sites if covers.get(site.node_id)]
+            uncovered_dropped = len(sites) - len(covered_sites)
+            sites = covered_sites
         if max_mutants is not None and max_mutants < len(sites):
             sites = sorted(
                 random.Random(seed).sample(sites, max_mutants),
@@ -407,7 +427,15 @@ def run_benchmark(
                     error,
                 )
             )
-        report = BenchReport(bench_id, report_dir, baseline.totals, mutants, _summary(mutants))
+        report = BenchReport(
+            bench_id,
+            report_dir,
+            baseline.totals,
+            mutants,
+            _summary(mutants),
+            include_uncovered,
+            uncovered_dropped,
+        )
         _write_reports(report)
         return report
     finally:

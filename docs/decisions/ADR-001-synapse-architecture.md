@@ -144,6 +144,18 @@ Python 3.12 with `uv`, `src/` layout, pydantic v2, FastAPI, SQLite (stdlib `sqli
   proximity to the failing point does so for 27/30 (top 1: 12/30). The combined key is the
   ranking shown everywhere.
 
+## Phase 2 (2026-11-15)
+
+- **Every language runs its tests.** Runner adapters for jest, Maven, Gradle, Go, Cargo,
+  CMake/CTest, RSpec and .NET join pytest and vitest. Toolchains that write into the source tree
+  run in a shadow copy or an out-of-source build directory under the state directory. Without
+  coverage for a language, suspects come from the failure paths alone.
+- **LLM diagnosis with consensus.** Any OpenAI-compatible or Anthropic endpoint, cloud or local,
+  configured per user outside every repository. Two models diagnose independently; each proposed
+  patch is verified by running the tests in a copy; the models review each other when no patch is
+  proven; an arbiter decides a remaining disagreement. Tests outrank opinions. Patches are never
+  applied to the target.
+
 ## Delivered slices
 
 | Slice | Delivered |

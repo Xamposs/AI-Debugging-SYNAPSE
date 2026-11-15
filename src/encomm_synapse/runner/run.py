@@ -610,6 +610,7 @@ class TestRunner:
                     {
                         "node_id": suspect.node_id,
                         "score": suspect.score,
+                        "proximity": suspect.proximity,
                         "failed": suspect.failed,
                         "passed": suspect.passed,
                     }

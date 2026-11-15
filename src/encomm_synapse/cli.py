@@ -94,6 +94,9 @@ def _build_parser() -> argparse.ArgumentParser:
     bench_parser.add_argument("--tests", nargs="+", default=[], help="pytest paths or node IDs")
     bench_parser.add_argument("--max-mutants", type=int, default=None)
     bench_parser.add_argument("--seed", type=int, default=0)
+    bench_parser.add_argument(
+        "--include-uncovered", action="store_true", help="sample uncovered sites too"
+    )
     bench_parser.add_argument("--state-dir", default=None, help="override the state directory")
 
     grammars_parser = commands.add_parser("grammars", help="manage tree-sitter grammars")
@@ -260,12 +263,15 @@ def main(argv: list[str] | None = None) -> int:
                 seed=args.seed,
                 scope=args.scope,
                 test_paths=args.tests,
+                include_uncovered=args.include_uncovered,
             )
         except (OSError, RuntimeError, ValueError) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 1
         for line in summary_lines(report.summary):
             print(line)
+        print(f"sampling: {'including uncovered' if report.include_uncovered else 'covered only'}")
+        print(f"uncovered sites dropped: {report.uncovered_dropped}")
         print(f"report: {report.report_dir}")
         return 0
 

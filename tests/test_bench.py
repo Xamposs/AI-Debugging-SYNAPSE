@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 from pathlib import Path
 from typing import Any
@@ -104,7 +105,7 @@ def test_uncovered_and_baseline_failures_are_excluded(
         ]
 
     monkeypatch.setattr(bench, "_sites", select)
-    report = bench.run_benchmark(root, tmp_path / "state")
+    report = bench.run_benchmark(root, tmp_path / "state", include_uncovered=True)
     assert report.baseline_totals["failed"] == 2
     unused = next(item for item in report.mutants if item.node_id.endswith("::unused"))
     assert unused.status == "uncovered"
@@ -163,3 +164,32 @@ def test_sites_use_utf8_byte_offsets(tmp_path: Path) -> None:
     line = (root / "code.py").read_bytes().splitlines()[1]
     assert line[site.col_offset : site.end_col_offset] == b"3"
     assert site.mutated == "4"
+
+
+def test_filtering_precedes_sampling_and_is_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _fixture(tmp_path)
+    pricing = root / "shop" / "pricing.py"
+    pricing.write_text(
+        pricing.read_text(encoding="utf-8") + "\n\ndef unused():\n    return 42\n", encoding="utf-8"
+    )
+    original = bench._sites
+
+    def select(root: Path, nodes: list[Node], scope: str | None) -> list[bench.Site]:
+        return [
+            item
+            for item in original(root, nodes, scope)
+            if item.id == TAX_SITE or item.node_id.endswith("::unused")
+        ]
+
+    monkeypatch.setattr(bench, "_sites", select)
+    report = bench.run_benchmark(root, tmp_path / "state", max_mutants=1, seed=0)
+    assert [mutant.id for mutant in report.mutants] == [TAX_SITE]
+    assert report.uncovered_dropped == 1
+    saved = json.loads((report.report_dir / "report.json").read_text(encoding="utf-8"))
+    assert saved["include_uncovered"] is False
+    assert saved["uncovered_dropped"] == 1
+    assert "Uncovered sites dropped: 1" in (report.report_dir / "report.md").read_text(
+        encoding="utf-8"
+    )

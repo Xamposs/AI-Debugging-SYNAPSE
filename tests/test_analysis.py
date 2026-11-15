@@ -2,13 +2,22 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import time
 from pathlib import Path, PurePosixPath
 
 import pytest
 
-from encomm_synapse.analysis import Selection, select_tests, to_graph_test_id, to_pytest_node_id
+from encomm_synapse.analysis import (
+    Selection,
+    combined_key,
+    select_tests,
+    suspects,
+    to_graph_test_id,
+    to_pytest_node_id,
+)
+from encomm_synapse.bench import _ranks
 from encomm_synapse.graph.indexer import Indexer
 from encomm_synapse.model import Edge, Node
 from encomm_synapse.paths import db_path
@@ -258,3 +267,48 @@ def test_python_below_3_12_runs_untraced(tmp_path: Path, monkeypatch: pytest.Mon
     with Store(db_path(state)) as store:
         assert store.coverage_counts() == (0, 0)
     assert list(state.glob("trace-*.json")) == []
+
+
+def test_current_failure_proximity_and_benchmark_ranking_agree(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    _add_file(state, "src/mod.py", [("alpha", 1, 4), ("beta", 6, 9), ("gamma", 11, 14)])
+    _add_file(state, "tests/test_mod.py", [("test_one", 1, 3), ("test_two", 5, 7)])
+    alpha, beta, gamma = (f"src/mod.py::{name}" for name in ("alpha", "beta", "gamma"))
+    test_one, test_two = (f"tests/test_mod.py::{name}" for name in ("test_one", "test_two"))
+    failures = [
+        {"test_id": test_one, "failure_path": [alpha, beta, gamma]},
+        {"test_id": test_two, "failure_path": [beta, alpha]},
+    ]
+    with Store(db_path(state)) as store:
+        store.replace_coverage({test_one: [alpha, beta, gamma], test_two: [alpha, beta, gamma]})
+        store.set_test_statuses(
+            [
+                (test_one, "failed", "one", "now", json.dumps(failures[0])),
+                (test_two, "failed", "one", "now", json.dumps(failures[1])),
+            ]
+        )
+    ranked = suspects(state)
+    assert [(item.node_id, item.proximity) for item in ranked] == [
+        (alpha, 1.0),
+        (gamma, 1.0),
+        (beta, 0.5),
+    ]
+    assert combined_key(ranked[0].score, ranked[0].proximity) == combined_key(
+        ranked[1].score, ranked[1].proximity
+    )
+    assert _ranks(state, alpha, failures)[1] == 2  # pessimistic tie
+    assert _ranks(state, beta, failures)[1] == 3
+
+    with Store(db_path(state)) as store:
+        store.set_test_statuses([(test_two, "passed", "two", "later", None)])
+    ranked = suspects(state)
+    assert [(item.node_id, item.proximity) for item in ranked] == [
+        (gamma, 1.0),
+        (beta, 0.5),
+        (alpha, 0.333333),
+    ]
+    assert _ranks(state, alpha, [failures[0]])[1] == 3
+
+    with Store(db_path(state)) as store:
+        store.set_test_statuses([(test_one, "passed", "three", "later", None)])
+    assert suspects(state) == []

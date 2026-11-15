@@ -1072,6 +1072,9 @@ function renderSuspects() {
     const score = Number(suspect.score) || 0;
     row.append(element("span", "score", score.toFixed(3)));
     row.append(element("span", "sym", symbolName(suspect.node_id) || suspect.node_id));
+    if (Number(suspect.proximity) > 0) {
+      row.append(element("span", "counts", "on failure path"));
+    }
     const bar = element("span", "bar");
     bar.style.width = `${Math.max(3, Math.min(100, score * 100))}%`;
     row.append(bar);
@@ -1303,6 +1306,7 @@ function handleEvent(event) {
     const changed = event.payload && event.payload.changed_files;
     if (Array.isArray(changed) && changed.length > 0) loadView(true);
     loadFailures();
+    loadSuspects();
     return;
   }
   if (event.type === "test.run.started") {
@@ -1327,6 +1331,10 @@ function handleEvent(event) {
     const ranked = event.payload && Array.isArray(event.payload.suspects)
       ? event.payload.suspects
       : [];
+    if (ranked.some((suspect) => typeof suspect.proximity !== "number")) {
+      loadSuspects();
+      return;
+    }
     state.suspects = ranked.slice(0, 10);
     renderSuspects();
     loadView(true);

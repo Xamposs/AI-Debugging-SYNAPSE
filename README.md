@@ -71,14 +71,15 @@ to `synapse_run_tests`. Check `synapse_failures` again.
 `synapse bench PATH` seeds small Python mutations in a temporary copy and measures whether
 covering tests detect them and where SYNAPSE ranks the changed function. Top-1 and top-5
 are the proportions of detected mutants whose function ranks within the first one or five
-positions, using pessimistic ranks for ties. The report also shows survivors, uncovered
+positions, using pessimistic ranks for ties. By default, only sites covered by baseline-passing
+tests are sampled; use `--include-uncovered` to include all sites. The report also shows survivors, uncovered
 mutants, errors, failure-path hits and a combined score-and-proximity ranking. JSON and
 Markdown reports are kept in the state directory; the temporary copy is removed.
 
 For a large project, limit both the mutated area and baseline test run:
 
 ```powershell
-synapse bench C:\path\to\project --scope src/example --tests tests/test_example.py --max-mutants 30 --seed 1
+synapse bench C:\path\to\project --scope kalhas/domain_packs/conformance_stockflow --tests tests/test_conformance_stockflow_domain_pack.py --max-mutants 30 --seed 1
 ```
 
 See `docs/decisions/ADR-001-synapse-architecture.md` for the architecture.
