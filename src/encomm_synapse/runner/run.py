@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -398,9 +398,10 @@ class TestRunner:
 
     __test__ = False
 
-    def __init__(self, root: Path, state_dir: Path) -> None:
+    def __init__(self, root: Path, state_dir: Path, extra_pythonpath: Sequence[Path] = ()) -> None:
         self.root = root.resolve()
         self.state_dir = state_dir
+        self.extra_pythonpath = tuple(extra_pythonpath)
 
     def config(self) -> TestConfig:
         """Return the per-project test configuration."""
@@ -489,6 +490,12 @@ class TestRunner:
                 str(plugin_dir) + os.pathsep + previous_path if previous_path else str(plugin_dir)
             )
             env["SYNAPSE_TRACE_OUT"] = str(trace)
+
+        if self.extra_pythonpath:
+            entries = [str(path) for path in self.extra_pythonpath]
+            if env.get("PYTHONPATH"):
+                entries.append(env["PYTHONPATH"])
+            env["PYTHONPATH"] = os.pathsep.join(entries)
 
         selected: list[str] | None = None
         if selection and adapter.name == "pytest":

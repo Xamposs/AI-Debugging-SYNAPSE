@@ -62,9 +62,9 @@ def test_traced_run_records_coverage_and_ranks_suspects(tmp_path: Path) -> None:
 
     ranked = [(s.node_id, s.score, s.failed, s.passed) for s in suspects(state)]
     assert ranked == [
-        ("calc/api.py::total", SCORE, 1, 2),
-        ("calc/core.py::add_all", SCORE, 1, 2),
         ("calc/core.py::checked", SCORE, 1, 2),
+        ("calc/core.py::add_all", SCORE, 1, 2),
+        ("calc/api.py::total", SCORE, 1, 2),
     ]
 
     average = select_tests(state, ["calc/api.py::average"])
@@ -90,9 +90,9 @@ def test_api_exposes_suspects_and_view_suspicion(tmp_path: Path) -> None:
 
     listed: list[dict[str, Any]] = client.get("/api/suspects").json()
     assert [(s["node_id"], s["score"]) for s in listed] == [
-        ("calc/api.py::total", SCORE),
-        ("calc/core.py::add_all", SCORE),
         ("calc/core.py::checked", SCORE),
+        ("calc/core.py::add_all", SCORE),
+        ("calc/api.py::total", SCORE),
     ]
 
     files = client.get("/api/view", params={"level": "files"}).json()

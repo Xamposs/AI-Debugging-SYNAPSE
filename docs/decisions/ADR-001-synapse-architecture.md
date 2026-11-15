@@ -122,22 +122,47 @@ Python 3.12 with `uv`, `src/` layout, pydantic v2, FastAPI, SQLite (stdlib `sqli
 `watchdog`, `coverage`, `mcp`. Gates: `pytest`, `ruff check`, `ruff format --check`,
 `mypy --strict`. Only MIT, Apache-2.0 or BSD dependencies. Windows is a first-class platform.
 
-## Roadmap (one slice at a time, each verified before the next)
+## Amendments (2026-11-15, after measurement)
 
-| Slice | Delivers |
+- **D7 replaced.** The force-directed graph froze the browser on a real repository (11 000 nodes,
+  32 000 links, live physics) and explained nothing. The map is now aggregated
+  (packages → files → symbols), laid out in layers on the server (weighted greedy feedback-arc-set,
+  longest path, barycenter sweeps), drawn on a plain Canvas with no physics, and filtered by
+  "how much is drawn". `force-graph` stays vendored but unused.
+- **Projects hub.** `synapse` opens a local page where any folder can be added; each project has
+  its own map at `/p/<id>/`. Host and same-origin checks protect HTTP and WebSocket endpoints
+  (cross-site WebSocket hijacking was found and fixed during review).
+- **Tests and coverage.** Tests run outside the agent; per-test function coverage comes from a
+  small `sys.monitoring` pytest plugin (Python 3.12+, about 6.5 % overhead on the real
+  repository), not from `coverage.py`. Only the affected tests run after a change. The UI always
+  shows the current known failures, never just the last (possibly partial) run.
+- **Call resolution.** Python references are resolved through imports, module aliases and
+  `self`/`cls`; builtins and external modules are counted apart. On the real repository the
+  unresolved references fell from about 31 000 to about 12 000.
+- **Suspect ranking.** Measured on the real repository (`conformance_stockflow`, 37 mutants, 30
+  detected): Ochiai alone puts the mutated function in the top 5 for 20/30; Ochiai followed by
+  proximity to the failing point does so for 27/30 (top 1: 12/30). The combined key is the
+  ranking shown everywhere.
+
+## Delivered slices
+
+| Slice | Delivered |
 | --- | --- |
-| S01 | Package, model, SQLite store, event log, multi-language indexer, `synapse index`, `synapse serve` with a static graph in the browser |
-| S02 | File watcher, incremental re-index, `node.changed` events, WebSocket, live pulses in the UI |
-| S03 | Runner adapters (pytest, vitest/jest, go, cargo), JUnit parsing, stack-trace mapping, red failure paths |
-| S04 | UI: side panel, search, semantic zoom, timeline scrubber |
-| S05 | Per-test coverage (Python), `covers` edges, Ochiai heat, affected-test selection |
-| S06 | MCP server |
-| S07 | Evaluation: seeded-bug (mutation) benchmark that measures top-1 / top-5 localization |
+| S01 | Data model, SQLite store, event log, multi-language indexer (tree-sitter tags), CLI, server |
+| S02 | Watcher, per-function change detection, events API, WebSocket |
+| S03 | Layered aggregated map, Canvas UI, live pulses |
+| S04 | Projects hub, folder browser, relative UI URLs |
+| S05 | Test runner adapters, JUnit, failure paths on the map, origin guard |
+| S06 | Tracing plugin, coverage, affected-test selection, Ochiai heat |
+| S07 | Current failure state, cross-process run lock, MCP server |
+| S08 | Import-aware Python call resolution |
+| S09 | Mutation benchmark |
+| S10 | Combined suspect ranking, covered-only benchmark sampling |
 
 ## Consequences
 
 - One tool works on every repository we own, without touching any of them.
 - The static graph alone is approximate; the value comes from combining it with change and
-  runtime signals. Localization quality is measured (S07), not assumed.
+  runtime signals. Localization quality is measured (`synapse bench`), not assumed.
 - JUnit and tags queries keep the language list open; coverage-based heat starts with Python
   and is added per language.

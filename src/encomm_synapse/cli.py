@@ -88,6 +88,14 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     mcp_parser.add_argument("--state-dir", default=None, help="override the state directory")
 
+    bench_parser = commands.add_parser("bench", help="measure localization with seeded bugs")
+    bench_parser.add_argument("path", help="repository root to observe")
+    bench_parser.add_argument("--scope", default=None, help="POSIX path prefix to mutate")
+    bench_parser.add_argument("--tests", nargs="+", default=[], help="pytest paths or node IDs")
+    bench_parser.add_argument("--max-mutants", type=int, default=None)
+    bench_parser.add_argument("--seed", type=int, default=0)
+    bench_parser.add_argument("--state-dir", default=None, help="override the state directory")
+
     grammars_parser = commands.add_parser("grammars", help="manage tree-sitter grammars")
     grammars_commands = grammars_parser.add_subparsers(dest="grammars_command", required=True)
     grammars_commands.add_parser("list", help="list the grammars present locally")
@@ -237,6 +245,29 @@ def main(argv: list[str] | None = None) -> int:
         if root is None:
             return 2
         return _mcp(root, _state_dir(root, args.state_dir))
+
+    if args.command == "bench":
+        from encomm_synapse.bench import run_benchmark, summary_lines
+
+        root = _require_directory(args.path)
+        if root is None:
+            return 2
+        try:
+            report = run_benchmark(
+                root,
+                _state_dir(root, args.state_dir),
+                max_mutants=args.max_mutants,
+                seed=args.seed,
+                scope=args.scope,
+                test_paths=args.tests,
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        for line in summary_lines(report.summary):
+            print(line)
+        print(f"report: {report.report_dir}")
+        return 0
 
     if args.command == "grammars":
         if args.grammars_command == "list":

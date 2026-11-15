@@ -542,3 +542,26 @@ class Store:
             "SELECT test_id, detail FROM test_status WHERE detail IS NOT NULL"
         )
         return {row["test_id"]: str(row["detail"]) for row in rows}
+
+    def benchmark_snapshot(
+        self,
+    ) -> tuple[list[tuple[str, str, str, str, str | None]], list[tuple[str, str]]]:
+        """Capture mutable test state for an isolated benchmark baseline."""
+        statuses = self._db().execute(
+            "SELECT test_id, status, run_id, finished_at, detail FROM test_status"
+        )
+        coverage = self._db().execute("SELECT test_id, node_id FROM test_coverage")
+        return ([tuple(row) for row in statuses], [tuple(row) for row in coverage])
+
+    def restore_benchmark_snapshot(
+        self,
+        statuses: list[tuple[str, str, str, str, str | None]],
+        coverage: list[tuple[str, str]],
+    ) -> None:
+        """Restore test state in the benchmark's private store; events remain append-only."""
+        conn = self._db()
+        conn.execute("DELETE FROM test_status")
+        conn.execute("DELETE FROM test_coverage")
+        conn.executemany("INSERT INTO test_status VALUES (?, ?, ?, ?, ?)", statuses)
+        conn.executemany("INSERT INTO test_coverage VALUES (?, ?)", coverage)
+        conn.commit()

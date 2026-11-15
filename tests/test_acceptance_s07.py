@@ -112,9 +112,9 @@ def test_mcp_server_answers_where_the_bug_is(tmp_path: Path) -> None:
 
     ranked = _call(server, "synapse_suspects", {"limit": 5})["suspects"]
     assert [(s["node_id"], s["score"], s["location"]) for s in ranked] == [
-        ("calc/api.py::total", 0.57735, "calc/api.py:4-5"),
-        ("calc/core.py::add_all", 0.57735, "calc/core.py:7-8"),
         ("calc/core.py::checked", 0.57735, "calc/core.py:1-4"),
+        ("calc/core.py::add_all", 0.57735, "calc/core.py:7-8"),
+        ("calc/api.py::total", 0.57735, "calc/api.py:4-5"),
     ]
 
     node = _call(server, "synapse_node", {"node_id": "calc/core.py::checked"})
