@@ -43,6 +43,12 @@ def parse_junit(path: Path) -> list[CaseResult]:
             message = child.get("message")
             text = child.text or ""
             break
+        if status in {"failed", "error"} and not text:
+            text = "\n".join(
+                child.text or ""
+                for child in element
+                if child.tag.rsplit("}", 1)[-1] in {"system-out", "system-err"}
+            )
         try:
             time_s = float(element.get("time", "0") or 0)
         except ValueError:

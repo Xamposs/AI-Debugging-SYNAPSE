@@ -18,6 +18,7 @@ from encomm_synapse.runner.adapters import (
     TestConfig,
     auto_run_enabled,
     detect_adapter,
+    detect_adapters,
     load_config,
     save_config,
 )
@@ -90,6 +91,7 @@ class TestService:
             selection = list(self._selection) if running and self._selection else None
         config = self.config()
         adapter = self.adapter()
+        adapters = detect_adapters(self.root, config)
         tests_now = current_test_state(self.state_dir)
         with Store(db_path(self.state_dir)) as store:
             coverage_tests, coverage_nodes = store.coverage_counts()
@@ -97,6 +99,10 @@ class TestService:
             "running": running,
             "run_id": run_id,
             "adapter": adapter.name if adapter is not None else None,
+            "adapters": [
+                {"name": item.name, "mode": item.mode, "available": item.available}
+                for item in adapters
+            ],
             "command": list(adapter.command) if adapter is not None else None,
             "auto_run": auto_run_enabled(config, adapter),
             "selection": selection,
@@ -138,8 +144,8 @@ class TestService:
         """Start one background run and return its id."""
         if run_lock_held(self.state_dir, self.config().timeout_s):
             raise RunBusy(RUN_BUSY)
-        adapter = self.adapter()
-        if adapter is None:
+        adapters = detect_adapters(self.root, self.config())
+        if not adapters:
             raise NoAdapter("no test runner detected; set a command")
         with self._lock:
             if self._thread is not None and self._thread.is_alive():

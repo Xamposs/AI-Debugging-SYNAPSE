@@ -338,7 +338,10 @@ def run_benchmark(
         if (copied / "src").is_dir():
             extra.append(copied / "src")
         Indexer(copied, state).index()
-        runner = TestRunner(copied, state, extra_pythonpath=extra)
+        with Store(db_path(state)) as store:
+            if not any(node.lang == "python" for node in store.nodes()):
+                raise ValueError("benchmark supports Python projects only")
+        runner = TestRunner(copied, state, extra_pythonpath=extra, adapter_names=("pytest",))
         baseline = runner.run(trigger="bench-baseline", selection=list(test_paths) or None)
         if baseline.error:
             raise RuntimeError(f"baseline run failed: {baseline.error}")

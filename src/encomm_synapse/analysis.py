@@ -82,12 +82,28 @@ def _is_test_path(path: str) -> bool:
 
 
 def is_test_node(node: Node) -> bool:
-    """Return True for ``function``/``method`` nodes that look like tests."""
-    return (
-        node.kind in ("function", "method")
-        and node.name.startswith("test")
-        and _is_test_path(node.path)
-    )
+    """Recognize test functions and methods using each language's test conventions."""
+    if node.kind not in ("function", "method"):
+        return False
+    path = PurePosixPath(node.path)
+    parts, name = path.parts, path.name
+    if path.suffix in {".py", ".pyi"}:
+        return node.name.startswith("test") and _is_test_path(node.path)
+    if path.suffix in {".java", ".kt"}:
+        return "src/test/" in node.path or name.endswith(("Test.java", "Tests.java", "Test.kt"))
+    if path.suffix == ".go":
+        return name.endswith("_test.go") and node.name.startswith("Test")
+    if path.suffix == ".rs":
+        return "tests" in parts[:-1] or node.name.startswith("test_")
+    if path.suffix in {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"}:
+        return "__tests__" in parts[:-1] or ".test." in name or ".spec." in name
+    if path.suffix == ".rb":
+        return name.endswith(("_spec.rb", "_test.rb")) or name.startswith("test_")
+    if path.suffix in {".c", ".cc", ".cpp", ".h", ".hpp"}:
+        return any(part in {"test", "tests"} for part in parts[:-1])
+    if path.suffix == ".cs":
+        return name.endswith("Tests.cs") or "tests" in (part.lower() for part in parts[:-1])
+    return False
 
 
 def _test_ids(nodes: list[Node]) -> set[str]:
@@ -234,6 +250,17 @@ def suspects(state_dir: Path, limit: int = 20) -> list[Suspect]:
         statuses = store.test_statuses()
 
     proximity = failure_proximities(current_test_state(state_dir).failures)
+
+    if not coverage:
+        path_ranked = [
+            Suspect(node_id=node_id, score=0.0, failed=0, passed=0, proximity=value)
+            for node_id, value in proximity.items()
+            if node_id in nodes
+            and nodes[node_id].kind != "file"
+            and not is_test_node(nodes[node_id])
+        ]
+        path_ranked.sort(key=lambda suspect: (-suspect.proximity, suspect.node_id))
+        return path_ranked[:limit]
 
     files = {node.path for node in nodes.values() if node.kind == "file"}
     statuses = {

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sys
 from dataclasses import dataclass, field
@@ -28,24 +29,65 @@ class TestConfig:
 
 @dataclass(frozen=True)
 class Adapter:
-    """A resolved way to run the target's tests and write a JUnit report."""
+    """A detected toolchain and the steps needed to run its tests."""
 
     name: str
     command: tuple[str, ...]
     python: str
     env: dict[str, str] = field(default_factory=dict)
+    steps: list[list[str]] = field(default_factory=list)
+    mode: str = "in_place"
+    report: str = "junit"
+    report_glob: str | None = None
+    supports_selection: bool = False
+    available: bool = True
+    missing_tool: str | None = None
 
-    def resolve(self, junit: Path, root: Path | None = None) -> tuple[list[str], dict[str, str]]:
+    def resolve(
+        self,
+        junit: Path,
+        root: Path | None = None,
+        state: Path | None = None,
+        shadow: Path | None = None,
+        trx: Path | None = None,
+    ) -> tuple[list[str], dict[str, str]]:
         """Substitute ``{junit}``, ``{python}`` and ``{root}`` in the command."""
         text = str(junit)
         root_text = str(root) if root is not None else ""
-        args = [
-            arg.replace("{junit}", text)
-            .replace("{python}", self.python)
-            .replace("{root}", root_text)
-            for arg in self.command
-        ]
-        return args, dict(self.env)
+        replacements = {
+            "{junit}": text,
+            "{python}": self.python,
+            "{root}": root_text,
+            "{state}": str(state or ""),
+            "{shadow}": str(shadow or ""),
+            "{trx}": str(trx or ""),
+        }
+
+        def expand(value: str) -> str:
+            for key, replacement in replacements.items():
+                value = value.replace(key, replacement)
+            return value
+
+        return [expand(arg) for arg in self.command], {
+            key: expand(value) for key, value in self.env.items()
+        }
+
+    def resolved_steps(
+        self, junit: Path, root: Path, state: Path, shadow: Path, trx: Path
+    ) -> list[list[str]]:
+        """Resolve all placeholders in each command step."""
+        result = []
+        for step in self.steps or [list(self.command)]:
+            partial = Adapter(self.name, tuple(step), self.python)
+            command, _ = partial.resolve(junit, root, state, shadow, trx)
+            result.append(command)
+        return result
+
+
+def resolve_tool(name: str) -> list[str] | None:
+    """Locate one executable, including Windows executable and command shims."""
+    found = shutil.which(name)
+    return [found] if found is not None else None
 
 
 def config_path(state_dir: Path) -> Path:
@@ -116,55 +158,228 @@ def _has_pytest(root: Path) -> bool:
     return False
 
 
-def _has_vitest(root: Path) -> bool:
+def _dependencies(root: Path) -> set[str]:
     try:
         raw = json.loads((root / "package.json").read_text("utf-8"))
     except (OSError, ValueError):
-        return False
+        return set()
     if not isinstance(raw, dict):
-        return False
+        return set()
+    found: set[str] = set()
     for key in ("dependencies", "devDependencies"):
         block = raw.get(key)
-        if isinstance(block, dict) and "vitest" in block:
-            return True
-    return False
+        if isinstance(block, dict):
+            found.update(block)
+    return found
+
+
+def detect_adapters(root: Path, config: TestConfig) -> list[Adapter]:
+    """Return every matching adapter in deterministic order, including unavailable tools."""
+    python = python_for(root)
+    if config.command is not None:
+        return [
+            Adapter(
+                name="custom", command=tuple(config.command), python=python, steps=[config.command]
+            )
+        ]
+
+    found: list[Adapter] = []
+
+    def add(
+        name: str,
+        tool: str,
+        args: list[str],
+        *,
+        mode: str = "in_place",
+        report: str = "junit",
+        report_glob: str | None = None,
+        env: dict[str, str] | None = None,
+        selection: bool = False,
+        prefix: list[str] | None = None,
+    ) -> None:
+        tool_prefix = prefix if prefix is not None else resolve_tool(tool)
+        command = [*(tool_prefix or [tool]), *args]
+        found.append(
+            Adapter(
+                name=name,
+                command=tuple(command),
+                python=python,
+                env=env or {},
+                steps=[command],
+                mode=mode,
+                report=report,
+                report_glob=report_glob,
+                supports_selection=selection,
+                available=tool_prefix is not None,
+                missing_tool=tool if tool_prefix is None else None,
+            )
+        )
+
+    if _has_pytest(root):
+        command = [
+            "{python}",
+            "-m",
+            "pytest",
+            "-p",
+            "no:cacheprovider",
+            "-q",
+            "--rootdir={root}",
+            "--junitxml={junit}",
+        ]
+        found.append(
+            Adapter(
+                name="pytest",
+                command=tuple(command),
+                steps=[command],
+                python=python,
+                env={"PYTHONDONTWRITEBYTECODE": "1"},
+                supports_selection=True,
+            )
+        )
+
+    dependencies = _dependencies(root)
+    if "vitest" in dependencies:
+        add(
+            "vitest",
+            "npx",
+            ["vitest", "run", "--reporter=junit", "--no-cache", "--outputFile={junit}"],
+            selection=True,
+            env={
+                "npm_config_offline": "true",
+                "npm_config_cache": "{state}/npm-cache",
+                "VITEST_FS_MODULE_CACHE": "false",
+                "NODE_DISABLE_COMPILE_CACHE": "1",
+            },
+        )
+    if {"jest", "jest-junit"} <= dependencies:
+        add(
+            "jest",
+            "npx",
+            [
+                "jest",
+                "--ci",
+                "--reporters=default",
+                "--reporters=jest-junit",
+                "--cacheDirectory={state}/jest-cache",
+            ],
+            selection=True,
+            env={
+                "JEST_JUNIT_OUTPUT_FILE": "{junit}",
+                "npm_config_offline": "true",
+                "npm_config_cache": "{state}/npm-cache",
+            },
+        )
+    if (root / "pom.xml").is_file():
+        add(
+            "maven",
+            "mvn",
+            ["-B", "-q", "-o", "test", "-Dmaven.test.failure.ignore=true"],
+            mode="shadow",
+            report_glob="**/target/surefire-reports/TEST-*.xml",
+            selection=True,
+        )
+    if (root / "build.gradle").is_file() or (root / "build.gradle.kts").is_file():
+        wrapper = root / ("gradlew.bat" if os.name == "nt" else "gradlew")
+        prefix = ["{shadow}/" + wrapper.name] if wrapper.is_file() else None
+        add(
+            "gradle",
+            "gradle",
+            ["test", "--continue", "--offline"],
+            mode="shadow",
+            report_glob="**/build/test-results/test/*.xml",
+            selection=True,
+            prefix=prefix,
+        )
+    if (root / "go.mod").is_file():
+        add(
+            "go",
+            "go",
+            ["test", "-json", "./..."],
+            report="go_json",
+            selection=True,
+            env={
+                "GOPROXY": "off",
+                "GOSUMDB": "off",
+                "GOCACHE": "{state}/go-cache",
+                "GOFLAGS": "-mod=readonly",
+                "GOTOOLCHAIN": "local",
+            },
+        )
+    if (root / "Cargo.toml").is_file():
+        add(
+            "cargo",
+            "cargo",
+            ["test", "--no-fail-fast", "--locked"],
+            report="libtest",
+            selection=True,
+            env={
+                "CARGO_TARGET_DIR": "{state}/cargo-target",
+                "CARGO_NET_OFFLINE": "true",
+                "RUSTUP_AUTO_INSTALL": "0",
+            },
+        )
+    if (root / "CMakeLists.txt").is_file():
+        cmake, ctest = resolve_tool("cmake"), resolve_tool("ctest")
+        steps = [
+            [
+                *(cmake or ["cmake"]),
+                "-S",
+                "{root}",
+                "-B",
+                "{state}/cmake-build",
+                "-DFETCHCONTENT_FULLY_DISCONNECTED=ON",
+            ],
+            [*(cmake or ["cmake"]), "--build", "{state}/cmake-build", "--config", "Debug"],
+            [
+                *(ctest or ["ctest"]),
+                "--test-dir",
+                "{state}/cmake-build",
+                "--output-junit",
+                "{junit}",
+                "-C",
+                "Debug",
+            ],
+        ]
+        found.append(
+            Adapter(
+                "ctest",
+                tuple(steps[-1]),
+                python,
+                steps=steps,
+                mode="out_of_source",
+                available=cmake is not None and ctest is not None,
+                missing_tool="cmake" if cmake is None else "ctest" if ctest is None else None,
+            )
+        )
+    lock = root / "Gemfile.lock"
+    if lock.is_file() and "rspec_junit_formatter" in lock.read_text(
+        encoding="utf-8", errors="replace"
+    ):
+        add(
+            "rspec",
+            "bundle",
+            ["exec", "rspec", "--format", "RspecJunitFormatter", "--out", "{junit}"],
+            env={"BUNDLE_FROZEN": "true", "BUNDLE_APP_CONFIG": "{state}/bundle"},
+        )
+    if any(root.glob("*.sln")) or any(root.glob("*.csproj")):
+        add(
+            "dotnet",
+            "dotnet",
+            [
+                "test",
+                "--no-restore",
+                "--artifacts-path",
+                "{state}/dotnet",
+                "--logger",
+                "trx;LogFileName={trx}",
+                "--results-directory",
+                "{state}/trx",
+            ],
+            report="trx",
+        )
+    return found
 
 
 def detect_adapter(root: Path, config: TestConfig) -> Adapter | None:
-    """Return the configured or detected adapter; None means runs are refused."""
-    python = python_for(root)
-    if config.command is not None:
-        return Adapter(name="custom", command=tuple(config.command), python=python)
-
-    if _has_pytest(root):
-        return Adapter(
-            name="pytest",
-            command=(
-                "{python}",
-                "-m",
-                "pytest",
-                "-p",
-                "no:cacheprovider",
-                "-q",
-                "--rootdir={root}",
-                "--junitxml={junit}",
-            ),
-            python=python,
-            env={"PYTHONDONTWRITEBYTECODE": "1"},
-        )
-
-    if _has_vitest(root):
-        npx = shutil.which("npx")
-        if npx is not None:
-            return Adapter(
-                name="vitest",
-                command=(
-                    npx,
-                    "vitest",
-                    "run",
-                    "--reporter=junit",
-                    "--outputFile={junit}",
-                ),
-                python=python,
-            )
-    return None
+    """Return the first available adapter for legacy callers."""
+    return next((adapter for adapter in detect_adapters(root, config) if adapter.available), None)

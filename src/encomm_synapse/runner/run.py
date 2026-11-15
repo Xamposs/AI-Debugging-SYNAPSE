@@ -25,6 +25,7 @@ from encomm_synapse.runner.adapters import (
     Adapter,
     TestConfig,
     detect_adapter,
+    detect_adapters,
     load_config,
 )
 from encomm_synapse.runner.frames import Frame, extract_frames
@@ -169,24 +170,97 @@ def resolve_test_id(
     """
     file: str | None = None
     class_parts: list[str] = []
-    if "/" in classname and classname in file_paths:
-        file = classname
+    normal = classname.replace("\\", "/").removeprefix("./")
+    if normal in file_paths:
+        file = normal
     else:
+        extensions = (
+            ".py",
+            ".java",
+            ".kt",
+            ".go",
+            ".rs",
+            ".js",
+            ".jsx",
+            ".ts",
+            ".tsx",
+            ".rb",
+            ".c",
+            ".cc",
+            ".cpp",
+            ".cs",
+        )
         segments = [segment for segment in classname.split(".") if segment]
         for index in range(len(segments), 0, -1):
-            candidate = "/".join(segments[:index]) + ".py"
-            if candidate in file_paths:
-                file = candidate
+            prefix = "/".join(segments[:index])
+            candidates = {
+                path
+                for path in file_paths
+                for ext in extensions
+                if path == prefix + ext or path.endswith("/" + prefix + ext)
+            }
+            if len(candidates) == 1:
+                file = next(iter(candidates))
                 class_parts = segments[index:]
+                if file.endswith((".java", ".kt", ".cs")):
+                    class_parts.insert(0, segments[index - 1])
                 break
+        if file is None and normal:
+            package = normal.strip("/")
+            go_candidates = {
+                path
+                for path in file_paths
+                if path.endswith("_test.go")
+                and (
+                    PurePosixPath(path).parent.as_posix() == "."
+                    or package.endswith("/" + PurePosixPath(path).parent.as_posix())
+                    or package == PurePosixPath(path).parent.as_posix()
+                )
+                and f"{path}::{name.split('/')[0]}" in node_ids
+            }
+            if len(go_candidates) == 1:
+                file = next(iter(go_candidates))
+        if file is None:
+            suffix = classname.replace("::", ".").split(".")[-1]
+            base = name.split("[", 1)[0].split("/", 1)[0]
+            candidates = {
+                node_id
+                for node_id in node_ids
+                if node_id.partition("::")[2] in {base, f"{suffix}.{base}"}
+                and (
+                    "/test/" in "/" + node_id.lower()
+                    or "/tests/" in "/" + node_id.lower()
+                    or ".test." in node_id
+                    or ".spec." in node_id
+                    or "_test." in node_id
+                    or "_spec." in node_id
+                    or "test_" in node_id.lower()
+                    or "tests." in node_id.lower()
+                )
+            }
+            if len(candidates) == 1:
+                found = next(iter(candidates))
+                return found, found
     if file is None:
         return f"{classname}::{name}", None
 
-    base = name.split("[", 1)[0]
+    base = name.split("[", 1)[0].split("/", 1)[0]
     qualname = ".".join([*class_parts, base])
     node_id = f"{file}::{qualname}"
     if node_id in node_ids:
         return node_id, node_id
+    simple_id = f"{file}::{base}"
+    if simple_id in node_ids:
+        return simple_id, simple_id
+    method = base.rsplit(".", 1)[-1]
+    for possible in (
+        ".".join([*class_parts, method]),
+        f"{PurePosixPath(file).stem}.{method}",
+        method,
+    ):
+        candidate = f"{file}::{possible}"
+        if candidate in node_ids:
+            return candidate, candidate
     return f"{file}::{name}", None
 
 
@@ -232,6 +306,11 @@ def failure_path(
         relative = _normalise_frame(root, frame.path)
         if relative is None:
             continue
+        if relative not in nodes_by_path:
+            matches = [path for path in nodes_by_path if path.endswith("/" + relative)]
+            if len(matches) != 1:
+                continue
+            relative = matches[0]
         out_frames.append({"path": relative, "line": frame.line})
         node_id = _innermost(nodes_by_path.get(relative, []), frame.line)
         if node_id is None:
@@ -359,17 +438,19 @@ def _ingest(
 def _prune(state_dir: Path) -> None:
     """Keep only the newest ``KEEP_RUNS`` JUnit reports, logs and traces."""
     newest: dict[str, float] = {}
+    artifacts: dict[str, list[Path]] = {}
     for pattern in ("junit-*.xml", "test-*.log", "trace-*.json"):
         for candidate in state_dir.glob(pattern):
-            run_id = candidate.stem.split("-", 1)[-1]
+            parts = candidate.stem.split("-", 2)
+            run_id = parts[1] if len(parts) > 1 else candidate.stem
             try:
                 stamp = candidate.stat().st_mtime
             except OSError:
                 continue
             newest[run_id] = max(newest.get(run_id, 0.0), stamp)
+            artifacts.setdefault(run_id, []).append(candidate)
     for run_id in sorted(newest, key=lambda item: newest[item], reverse=True)[KEEP_RUNS:]:
-        for pattern in (f"junit-{run_id}.xml", f"test-{run_id}.log", f"trace-{run_id}.json"):
-            target = state_dir / pattern
+        for target in artifacts[run_id]:
             try:
                 target.unlink()
             except OSError:
@@ -398,10 +479,17 @@ class TestRunner:
 
     __test__ = False
 
-    def __init__(self, root: Path, state_dir: Path, extra_pythonpath: Sequence[Path] = ()) -> None:
+    def __init__(
+        self,
+        root: Path,
+        state_dir: Path,
+        extra_pythonpath: Sequence[Path] = (),
+        adapter_names: Sequence[str] | None = None,
+    ) -> None:
         self.root = root.resolve()
         self.state_dir = state_dir
         self.extra_pythonpath = tuple(extra_pythonpath)
+        self.adapter_names = frozenset(adapter_names) if adapter_names is not None else None
 
     def config(self) -> TestConfig:
         """Return the per-project test configuration."""
@@ -423,13 +511,18 @@ class TestRunner:
         the run lock of this project.
         """
         identifier = run_id or uuid.uuid4().hex[:16]
+        state = self.state_dir.resolve()
+        if state == self.root or state.is_relative_to(self.root):
+            raise ValueError("test state directory must be outside the target")
         config = load_config(self.state_dir)
         self.state_dir.mkdir(parents=True, exist_ok=True)
         lock = RunLock(self.state_dir, identifier, config.timeout_s)
         lock.acquire()
         try:
-            adapter = detect_adapter(self.root, config)
-            if adapter is None:
+            adapters = detect_adapters(self.root, config)
+            if self.adapter_names is not None:
+                adapters = [adapter for adapter in adapters if adapter.name in self.adapter_names]
+            if not adapters:
                 return RunSummary(
                     run_id=identifier,
                     adapter=None,
@@ -439,7 +532,23 @@ class TestRunner:
                     failures=[],
                     error=NO_ADAPTER,
                 )
-            if selection and adapter.name != "pytest":
+            adapter = adapters[0]
+            if selection and adapter.name == "custom" and len(adapters) == 1 and trigger == "auto":
+                from encomm_synapse.analysis import current_test_state
+
+                known = current_test_state(self.state_dir).known_tests
+                if known > 300:
+                    self._append(
+                        "test.selection.skipped",
+                        {
+                            "adapter": "custom",
+                            "count": known,
+                            "reason": "too many tests; run manually",
+                        },
+                    )
+                    return RunSummary(identifier, "custom", None, 0, dict(ZERO_TOTALS), [], None)
+                selection = None
+            if selection and adapter.name == "custom" and len(adapters) == 1:
                 return RunSummary(
                     run_id=identifier,
                     adapter=adapter.name,
@@ -450,7 +559,11 @@ class TestRunner:
                     error="selective test runs are only supported for pytest",
                     selection=list(selection),
                 )
-            return self._run(identifier, trigger, selection, config, adapter)
+            if len(adapters) == 1 and adapter.name in {"pytest", "custom"}:
+                return self._run(identifier, trigger, selection, config, adapter)
+            from encomm_synapse.runner.multirun import run_adapters
+
+            return run_adapters(self, identifier, trigger, selection, config, adapters)
         finally:
             lock.release()
 
