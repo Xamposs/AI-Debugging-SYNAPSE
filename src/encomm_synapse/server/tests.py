@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -62,6 +63,7 @@ class TestService:
         self._timer: threading.Timer | None = None
         self._pending_after = False
         self._pending_ids: set[str] = set()
+        self.on_finished: Callable[[], None] | None = None
 
     # -- configuration ---------------------------------------------------
 
@@ -171,6 +173,8 @@ class TestService:
                 TestRunner(self.root, self.state_dir).run(
                     trigger=trigger, run_id=run_id, selection=selection
                 )
+                if self.on_finished is not None:
+                    self.on_finished()
             except RunBusyError:
                 if trigger == "auto" and selection:
                     with self._lock:

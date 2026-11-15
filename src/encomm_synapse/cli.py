@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 import threading
 import webbrowser
@@ -98,6 +99,20 @@ def _build_parser() -> argparse.ArgumentParser:
         "--include-uncovered", action="store_true", help="sample uncovered sites too"
     )
     bench_parser.add_argument("--state-dir", default=None, help="override the state directory")
+
+    diagnose_parser = commands.add_parser(
+        "diagnose", help="diagnose failing tests with configured models"
+    )
+    diagnose_parser.add_argument("path", help="repository root to observe")
+    diagnose_parser.add_argument("--state-dir", default=None)
+    diagnose_parser.add_argument("--json", action="store_true", dest="as_json")
+    diagnose_parser.add_argument("--keep-work", action="store_true")
+
+    llm_parser = commands.add_parser("llm", help="inspect or test configured model providers")
+    llm_commands = llm_parser.add_subparsers(dest="llm_command", required=True)
+    llm_commands.add_parser("list", help="list providers without exposing keys")
+    llm_test = llm_commands.add_parser("test", help="test one configured provider")
+    llm_test.add_argument("provider")
 
     grammars_parser = commands.add_parser("grammars", help="manage tree-sitter grammars")
     grammars_commands = grammars_parser.add_subparsers(dest="grammars_command", required=True)
@@ -273,6 +288,76 @@ def main(argv: list[str] | None = None) -> int:
         print(f"sampling: {'including uncovered' if report.include_uncovered else 'covered only'}")
         print(f"uncovered sites dropped: {report.uncovered_dropped}")
         print(f"report: {report.report_dir}")
+        return 0
+
+    if args.command == "diagnose":
+        from encomm_synapse.analysis import current_test_state
+        from encomm_synapse.diagnosis.consensus import diagnose
+        from encomm_synapse.llm.config import load_config, redact, secrets
+        from encomm_synapse.runner.run import TestRunner
+
+        root = _require_directory(args.path)
+        if root is None:
+            return 2
+        state = _state_dir(root, args.state_dir)
+        resolved_root = root.resolve()
+        if state.resolve().is_relative_to(resolved_root):
+            print("error: diagnosis state directory must be outside the target", file=sys.stderr)
+            return 1
+        if paths.default_config_dir().resolve().is_relative_to(resolved_root):
+            print("error: LLM configuration directory must be outside the target", file=sys.stderr)
+            return 1
+        try:
+            config = load_config()
+        except (OSError, ValueError):
+            print("error: invalid LLM configuration", file=sys.stderr)
+            return 1
+        if not config.roles.a:
+            print("error: roles.a must name a configured provider", file=sys.stderr)
+            return 1
+        try:
+            Indexer(root, state).index()
+            if not current_test_state(state).failures:
+                TestRunner(root, state, excluded_env_values=secrets(config)).run(
+                    trigger="diagnosis-baseline"
+                )
+            result = diagnose(root, state, config, keep_work=args.keep_work)
+        except (OSError, RuntimeError, ValueError) as exc:
+            print("error: " + redact(str(exc), secrets(config)), file=sys.stderr)
+            return 1
+        if args.as_json:
+            print(json.dumps(result, ensure_ascii=False))
+        else:
+            print(f"status: {result['status']}")
+            print(f"root cause: {result['root_cause_node']}")
+            print(f"explanation: {result['explanation']}")
+            for answer in result["answers"]:
+                print(f"round {answer['round']} {answer['role']}: {answer.get('verdict')}")
+            print(f"patch: {result['patch_path'] or 'none'}")
+        return 0
+
+    if args.command == "llm":
+        from encomm_synapse.llm.client import LlmError, complete
+        from encomm_synapse.llm.config import load_config, public_config
+
+        try:
+            config = load_config()
+        except (OSError, ValueError):
+            print("error: invalid LLM configuration", file=sys.stderr)
+            return 1
+        if args.llm_command == "list":
+            print(json.dumps(public_config(config), ensure_ascii=False))
+            return 0
+        provider = config.providers.get(args.provider)
+        if provider is None:
+            print("error: unknown provider", file=sys.stderr)
+            return 1
+        try:
+            complete(provider, "Reply briefly.", "Say OK.", config.timeout_s)
+        except LlmError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        print("ok")
         return 0
 
     if args.command == "grammars":

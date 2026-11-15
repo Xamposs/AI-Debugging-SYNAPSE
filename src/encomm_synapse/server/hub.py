@@ -6,6 +6,7 @@ import os
 import stat
 import sys
 import threading
+import time
 import traceback
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -17,12 +18,16 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 import encomm_synapse
 from encomm_synapse.graph.indexer import Indexer
 from encomm_synapse.live import LiveIndexer
+from encomm_synapse.llm.client import LlmError, complete
+from encomm_synapse.llm.config import load_config as load_llm_config
+from encomm_synapse.llm.config import merge_masks, public_config
+from encomm_synapse.llm.config import save_config as save_llm_config
 from encomm_synapse.paths import db_path
 from encomm_synapse.projects import Project, ProjectRegistry
 from encomm_synapse.server.app import WEB_DIR, create_app
@@ -100,7 +105,9 @@ def create_hub_app(
     def _mount(project: Project) -> None:
         if project.id in mounted:
             return
-        project_app = create_app(Path(project.path), config_dir / project.id, allowed_hosts=hosts)
+        project_app = create_app(
+            Path(project.path), config_dir / project.id, allowed_hosts=hosts, config_dir=config_dir
+        )
         app.mount(f"/p/{project.id}", project_app)
         services[project.id] = project_app.state.test_service
         mounted.add(project.id)
@@ -212,6 +219,73 @@ def create_hub_app(
     @app.get("/")
     def hub_page() -> FileResponse:
         return FileResponse(WEB_DIR / "hub.html")
+
+    @app.get("/api/llm")
+    def get_llm() -> dict[str, object]:
+        try:
+            return public_config(load_llm_config(config_dir))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="invalid LLM configuration") from exc
+
+    @app.put("/api/llm")
+    def put_llm(body: dict[str, Any]) -> dict[str, object]:
+        try:
+            resolved = config_dir.resolve()
+            if any(
+                resolved == Path(project.path).resolve()
+                or resolved.is_relative_to(Path(project.path).resolve())
+                for project in registry.list()
+            ):
+                raise ValueError("LLM configuration directory must be outside every project")
+            updated = merge_masks(body, load_llm_config(config_dir))
+            save_llm_config(updated, config_dir)
+            return public_config(updated)
+        except ValidationError as exc:
+            allowed = {
+                "providers",
+                "roles",
+                "a",
+                "b",
+                "arbiter",
+                "kind",
+                "base_url",
+                "model",
+                "api_key",
+                "api_key_env",
+                "headers",
+                "max_tokens",
+                "max_rounds",
+                "timeout_s",
+                "max_context_chars",
+                "auto_diagnose",
+            }
+            fields = [
+                ".".join(str(part) if str(part) in allowed else "*" for part in item["loc"])
+                or "roles"
+                for item in exc.errors()
+            ]
+            raise HTTPException(
+                status_code=400, detail="invalid fields: " + ", ".join(fields)
+            ) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400, detail="invalid LLM configuration or configuration directory"
+            ) from exc
+
+    @app.post("/api/llm/test/{provider_name}")
+    def test_llm(provider_name: str) -> dict[str, Any]:
+        try:
+            config = load_llm_config(config_dir)
+            provider = config.providers.get(provider_name)
+            if provider is None:
+                raise HTTPException(status_code=404, detail="unknown provider")
+            started = time.monotonic()
+            complete(provider, "Reply briefly.", "Say OK.", config.timeout_s)
+            return {"ok": True, "latency_ms": int((time.monotonic() - started) * 1000)}
+        except LlmError as exc:
+            return {"ok": False, "error": str(exc)}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="invalid LLM configuration") from exc
 
     @app.get("/api/projects")
     def list_projects() -> list[dict[str, Any]]:

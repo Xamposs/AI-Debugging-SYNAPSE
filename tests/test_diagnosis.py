@@ -1,0 +1,508 @@
+"""Diagnosis provider, patch, consensus, API and secret-safety checks."""
+
+from __future__ import annotations
+
+import asyncio
+import difflib
+import hashlib
+import json
+import shutil
+import threading
+import time
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+from mcp.types import CallToolResult
+
+from encomm_synapse.diagnosis import consensus
+from encomm_synapse.diagnosis.consensus import diagnose, parse_answer
+from encomm_synapse.diagnosis.context import build_context
+from encomm_synapse.diagnosis.verify import patch_paths, verify_patch
+from encomm_synapse.graph.indexer import Indexer
+from encomm_synapse.llm.client import LlmError, complete
+from encomm_synapse.llm.config import LlmConfig, Provider, Roles, save_config
+from encomm_synapse.runner.run import TestRunner
+from encomm_synapse.server.app import create_app
+from encomm_synapse.server.hub import create_hub_app
+
+FIXTURE = Path(__file__).parent / "fixtures" / "py_failing"
+SECRET = "sk-test-SECRET-123"
+
+
+class FakeServer(ThreadingHTTPServer):
+    def __init__(self) -> None:
+        super().__init__(("127.0.0.1", 0), Handler)
+        self.requests: list[dict[str, Any]] = []
+        self.answers: dict[str, list[Any]] = {}
+
+
+class Handler(BaseHTTPRequestHandler):
+    server: FakeServer
+
+    def do_POST(self) -> None:
+        size = int(self.headers.get("Content-Length", "0"))
+        body = json.loads(self.rfile.read(size))
+        self.server.requests.append(
+            {"path": self.path, "headers": dict(self.headers), "body": body}
+        )
+        queue = self.server.answers.setdefault(body["model"], [])
+        answer = (
+            queue.pop(0)
+            if queue
+            else {
+                "root_cause_node": "calc/core.py::checked",
+                "explanation": "bad",
+                "confidence": 0.5,
+                "patch": "",
+            }
+        )
+        if answer == "401":
+            self.send_response(401)
+            self.end_headers()
+            self.wfile.write(SECRET.encode())
+            return
+        if answer == "timeout":
+            time.sleep(0.2)
+            return
+        content = answer if isinstance(answer, str) else json.dumps(answer)
+        response: dict[str, Any] = (
+            {"content": [{"type": "text", "text": content}]}
+            if self.path == "/v1/messages"
+            else {"choices": [{"message": {"content": content}}]}
+        )
+        response["usage"] = {"input_tokens": 10, "output_tokens": 5}
+        data = json.dumps(response).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, format: str, *args: Any) -> None:
+        pass
+
+
+@pytest.fixture
+def fake_server() -> Iterator[FakeServer]:
+    server = FakeServer()
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def provider(
+    server: FakeServer, model: str, *, kind: str = "openai", key: str | None = None
+) -> Provider:
+    return Provider.model_validate(
+        {
+            "kind": kind,
+            "base_url": f"http://127.0.0.1:{server.server_port}"
+            + ("/v1" if kind == "openai" else ""),
+            "model": model,
+            "api_key": key,
+        }
+    )
+
+
+def answer(node: str = "calc/core.py::checked", patch: str = "", **extra: Any) -> dict[str, Any]:
+    return {
+        "root_cause_node": node,
+        "explanation": "evidence",
+        "confidence": 0.7,
+        "patch": patch,
+        **extra,
+    }
+
+
+def snapshot(root: Path) -> dict[str, str]:
+    return {
+        path.relative_to(root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in root.rglob("*")
+        if path.is_file()
+    }
+
+
+def diff(path: str, old: str, new: str) -> str:
+    return "".join(
+        difflib.unified_diff(
+            old.splitlines(True), new.splitlines(True), fromfile="a/" + path, tofile="b/" + path
+        )
+    )
+
+
+@pytest.fixture
+def failing_project(tmp_path: Path) -> tuple[Path, Path]:
+    root, state = tmp_path / "project", tmp_path / "state"
+    shutil.copytree(FIXTURE, root)
+    Indexer(root, state).index()
+    summary = TestRunner(root, state).run()
+    assert summary.totals["failed"] == 1
+    return root, state
+
+
+def test_provider_protocols_timeout_and_redaction(fake_server: FakeServer) -> None:
+    openai = provider(fake_server, "open", key=SECRET)
+    openai.headers = {"X-Extra": "extra-secret"}
+    fake_server.answers["open"] = ["ok", "401", "timeout"]
+    assert complete(openai, "system", "user", 2) == "ok"
+    request = fake_server.requests[-1]
+    assert request["path"] == "/v1/chat/completions"
+    assert request["headers"]["Authorization"] == "Bearer " + SECRET
+    assert request["headers"]["X-Extra"] == "extra-secret"
+    assert request["body"]["messages"][0]["content"] == "system"
+    with pytest.raises(LlmError) as error:
+        complete(openai, "", "", 2)
+    assert SECRET not in str(error.value)
+    with pytest.raises(LlmError):
+        complete(openai, "", "", 0.03)
+    anthropic = provider(fake_server, "anthropic", kind="anthropic")
+    fake_server.answers["anthropic"] = ["response"]
+    assert complete(anthropic, "system", "user", 2) == "response"
+    request = fake_server.requests[-1]
+    assert request["path"] == "/v1/messages"
+    assert "Authorization" not in request["headers"]
+    assert request["headers"]["Anthropic-Version"] == "2023-06-01"
+    assert request["body"]["max_tokens"] == 8192
+    fake_server.answers["local"] = ["local response"]
+    assert complete(provider(fake_server, "local"), "", "", 2) == "local response"
+    assert "Authorization" not in fake_server.requests[-1]["headers"]
+
+
+def test_json_extraction_and_retry(fake_server: FakeServer) -> None:
+    assert (
+        parse_answer("```json\n" + json.dumps(answer()) + "\n```").root_cause_node
+        == "calc/core.py::checked"
+    )
+    fake_server.answers["a"] = ["invalid", json.dumps(answer())]
+    record = consensus._ask(provider(fake_server, "a"), "context", 2, time.monotonic() + 5)
+    assert record["root_cause_node"] == "calc/core.py::checked"
+    assert record["usage"] == {"input_tokens": 10, "output_tokens": 5}
+    assert consensus.RETRY in fake_server.requests[-1]["body"]["messages"][1]["content"]
+    fake_server.answers["a"] = [json.dumps(answer("not-a-node")), json.dumps(answer())]
+    assert (
+        consensus._ask(
+            provider(fake_server, "a"),
+            "context",
+            2,
+            time.monotonic() + 5,
+            {"calc/core.py::checked"},
+        )["root_cause_node"]
+        == "calc/core.py::checked"
+    )
+    fake_server.answers["a"] = ["invalid", "still invalid"]
+    assert (
+        consensus._ask(provider(fake_server, "a"), "", 2, time.monotonic() + 5)["verdict"]
+        == "invalid"
+    )
+
+
+def test_real_patch_verdicts_and_target_snapshot(failing_project: tuple[Path, Path]) -> None:
+    root, state = failing_project
+    before = snapshot(root)
+    old = (root / "calc/core.py").read_text(encoding="utf-8")
+    fixed = old.replace('raise ValueError(f"negative value: {value}")', "return value")
+    no_effect = old.replace('f"negative value: {value}"', 'f"still negative: {value}"')
+    regressed = fixed.replace("    return value\n\n\n", "    return value + 1\n\n\n")
+    directory = state / "diagnosis" / "verification"
+    directory.mkdir(parents=True)
+    for index, (patch, expected) in enumerate(
+        [
+            (diff("calc/core.py", old, fixed), "fixed"),
+            (diff("calc/core.py", old, no_effect), "no_effect"),
+            (diff("calc/core.py", old, regressed), "regressed"),
+            ("broken diff", "does_not_apply"),
+            (diff("tests/test_calc.py", "old\n", "new\n"), "rejected_test_edit"),
+        ]
+    ):
+        assert (
+            verify_patch(root, state, directory, "a", index, patch, timeout=60)["verdict"]
+            == expected
+        )
+        assert snapshot(root) == before
+    assert patch_paths("diff --git a/../escape b/../escape\n") is None
+    assert patch_paths("diff --git a/a b/a\nnew file mode 120000\n") is None
+    kept = verify_patch(
+        root, state, directory, "b", 0, diff("calc/core.py", old, fixed), timeout=60, keep_work=True
+    )
+    assert kept["verdict"] == "fixed"
+    assert (directory / "work-b-0" / "calc" / "core.py").read_text(encoding="utf-8") == fixed
+    assert snapshot(root) == before
+
+
+def test_context_includes_evidence_and_respects_limit(failing_project: tuple[Path, Path]) -> None:
+    root, state = failing_project
+    context = build_context(root, state, 60000)
+    assert "# Current failures" in context
+    assert "# Failure paths" in context
+    assert "# Suspects" in context
+    assert "# Source" in context
+    assert "calc/core.py::checked" in context
+    assert "1: def checked" in context
+    assert len(build_context(root, state, 120)) <= 120
+
+
+def test_verification_refuses_to_copy_a_configured_secret(
+    failing_project: tuple[Path, Path],
+) -> None:
+    root, state = failing_project
+    (root / "secret.txt").write_text(SECRET, encoding="utf-8")
+    old = (root / "calc/core.py").read_text(encoding="utf-8")
+    fixed = old.replace('raise ValueError(f"negative value: {value}")', "return value")
+    directory = state / "diagnosis" / "secret-check"
+    directory.mkdir(parents=True)
+    result = verify_patch(
+        root,
+        state,
+        directory,
+        "a",
+        0,
+        diff("calc/core.py", old, fixed),
+        timeout=60,
+        secret_values=(SECRET,),
+        keep_work=True,
+    )
+    assert result["verdict"] == "unverified"
+    assert not (directory / "work-a-0").exists()
+    assert all(
+        SECRET.encode() not in path.read_bytes() for path in state.rglob("*") if path.is_file()
+    )
+
+
+def test_config_masks_and_origin(fake_server: FakeServer, tmp_path: Path) -> None:
+    app = create_hub_app(tmp_path / "config", watch=False, allowed_hosts=["testserver"])
+    client = TestClient(app)
+    cfg = LlmConfig(providers={"a": provider(fake_server, "a", key=SECRET)}, roles=Roles(a="a"))
+    response = client.put("/api/llm", json=cfg.model_dump(mode="json"))
+    assert response.status_code == 200
+    assert SECRET not in response.text
+    visible = response.json()
+    assert visible["providers"]["a"]["api_key"].startswith("••••")
+    assert client.put("/api/llm", json=visible).status_code == 200
+    assert SECRET not in client.get("/api/llm").text
+    test_response = client.post("/api/llm/test/a")
+    assert test_response.json()["ok"] is True
+    assert SECRET not in test_response.text
+    invalid = cfg.model_dump(mode="json")
+    invalid["providers"]["a"]["base_url"] = SECRET
+    error_response = client.put("/api/llm", json=invalid)
+    assert error_response.status_code == 400
+    assert "base_url" in error_response.text
+    assert SECRET not in error_response.text
+    assert (
+        client.put("/api/llm", json=visible, headers={"Origin": "http://evil.test"}).status_code
+        == 403
+    )
+
+
+def test_consensus_review_arbiter_and_secrets(
+    fake_server: FakeServer, failing_project: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, state = failing_project
+    cfg = LlmConfig(
+        providers={
+            "a": provider(fake_server, "a", key=SECRET),
+            "b": provider(fake_server, "b"),
+            "judge": provider(fake_server, "judge"),
+        },
+        roles=Roles(a="a", b="b", arbiter="judge"),
+        max_rounds=1,
+        timeout_s=2,
+    )
+    fake_server.answers["a"] = [answer(), answer()]
+    fake_server.answers["b"] = [answer("calc/core.py::add_all"), answer("calc/core.py::add_all")]
+    fake_server.answers["judge"] = [answer(choice="b")]
+    result = diagnose(root, state, cfg)
+    assert (result["status"], result["winner"]) == ("arbitrated", "b")
+    a_requests = [item for item in fake_server.requests if item["body"]["model"] == "a"]
+    assert "calc/core.py::add_all" in a_requests[-1]["body"]["messages"][1]["content"]
+    assert "verdict" in a_requests[-1]["body"]["messages"][1]["content"]
+    assert all(
+        SECRET.encode() not in path.read_bytes() for path in state.rglob("*") if path.is_file()
+    )
+    assert not list((state / "diagnosis" / result["id"]).glob("work-*"))
+    fake_server.answers["a"] = ["401"]
+    fake_server.answers["b"] = [answer()]
+    cfg.max_rounds = 0
+    result = diagnose(root, state, cfg)
+    assert result["winner"] == "b"
+    assert SECRET not in json.dumps(result)
+    assert all(
+        SECRET.encode() not in path.read_bytes() for path in state.rglob("*") if path.is_file()
+    )
+    fake_server.answers["a"] = ["401", answer(explanation=SECRET)]
+    fake_server.answers["b"] = [answer(), answer()]
+    cfg.max_rounds = 1
+    result = diagnose(root, state, cfg)
+    assert any(item.get("explanation") == "[REDACTED]" for item in result["answers"])
+    assert SECRET not in json.dumps(result)
+    assert all(
+        SECRET.encode() not in path.read_bytes() for path in state.rglob("*") if path.is_file()
+    )
+
+
+def test_api_missing_role_and_invalid_ids(tmp_path: Path) -> None:
+    root, state = tmp_path / "root", tmp_path / "state"
+    root.mkdir()
+    client = TestClient(create_app(root, state, config_dir=tmp_path / "config"))
+    assert client.post("/api/diagnose").status_code == 400
+    assert client.get("/api/diagnoses/not-an-id").status_code == 404
+
+
+def test_consensus_decision_matrix(
+    fake_server: FakeServer, failing_project: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, state = failing_project
+    cfg = LlmConfig(
+        providers={name: provider(fake_server, name) for name in ("a", "b", "judge")},
+        roles=Roles(a="a", b="b", arbiter="judge"),
+        max_rounds=1,
+        timeout_s=2,
+    )
+
+    def fake_verify(*args: Any, **kwargs: Any) -> dict[str, str]:
+        patch = args[5]
+        return {
+            "verdict": {"FIX": "fixed", "PART": "partial"}.get(patch, "no_effect"),
+            "output": "test evidence",
+        }
+
+    monkeypatch.setattr(consensus, "verify_patch", fake_verify)
+    a = "calc/core.py::checked"
+    b = "calc/core.py::add_all"
+
+    fake_server.answers.update({"a": [answer(a, "FIX")], "b": [answer(b, "BAD")]})
+    result = diagnose(root, state, cfg)
+    assert (result["status"], result["winner"]) == ("verified", "a")
+
+    fake_server.answers.update(
+        {"a": [answer(a, "BAD"), answer(a, "BAD")], "b": [answer(b, "BAD"), answer(b, "FIX")]}
+    )
+    result = diagnose(root, state, cfg)
+    assert (result["status"], result["winner"]) == ("verified", "b")
+    review = [item for item in fake_server.requests if item["body"]["model"] == "a"][-1]
+    assert "test evidence" in review["body"]["messages"][1]["content"]
+
+    cfg.max_rounds = 0
+    fake_server.answers.update({"a": [answer(a, "BAD")], "b": [answer(a, "PART")]})
+    before = len([item for item in fake_server.requests if item["body"]["model"] == "judge"])
+    result = diagnose(root, state, cfg)
+    assert (result["status"], result["winner"]) == ("agreed_unverified", "b")
+    assert (
+        len([item for item in fake_server.requests if item["body"]["model"] == "judge"]) == before
+    )
+
+    cfg.roles.arbiter = None
+    fake_server.answers.update({"a": [answer(a, "BAD")], "b": [answer(b, "BAD")]})
+    assert diagnose(root, state, cfg)["status"] == "disagreed"
+
+    cfg.roles.b = None
+    fake_server.answers["a"] = [answer(a, "BAD"), answer(a, "FIX")]
+    result = diagnose(root, state, cfg)
+    assert (result["status"], result["winner"], len(result["answers"])) == ("verified", "a", 2)
+
+    cfg.roles.b = "b"
+    fake_server.answers.update({"a": ["timeout"], "b": [answer(b, "BAD")]})
+    cfg.timeout_s = 0.03
+    result = diagnose(root, state, cfg)
+    assert (result["status"], result["winner"]) == ("unverified", "b")
+
+    cfg.roles.arbiter = "judge"
+    cfg.timeout_s = 2
+    fake_server.answers.update(
+        {
+            "a": [answer(a, "BAD")],
+            "b": [answer(b, "BAD")],
+            "judge": [answer(a, "FIX", choice="own")],
+        }
+    )
+    result = diagnose(root, state, cfg)
+    assert (result["status"], result["winner"]) == ("verified", "arbiter")
+
+
+def test_api_conflict_and_auto_diagnose_once(
+    fake_server: FakeServer,
+    failing_project: tuple[Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from encomm_synapse.server import diagnosis as diagnosis_server
+
+    root, state = failing_project
+    config_dir = tmp_path / "config"
+    cfg = LlmConfig(
+        providers={"a": provider(fake_server, "a")}, roles=Roles(a="a"), auto_diagnose=True
+    )
+    save_config(cfg, config_dir)
+    app = create_app(root, state, config_dir=config_dir)
+    client = TestClient(app)
+    started, release = threading.Event(), threading.Event()
+    calls: list[str] = []
+
+    def blocked(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        calls.append("started")
+        started.set()
+        release.wait(5)
+        directory = state / "diagnosis" / kwargs["diagnosis_id"]
+        directory.mkdir(parents=True)
+        directory.joinpath("result.json").write_text(
+            json.dumps(
+                {
+                    "id": kwargs["diagnosis_id"],
+                    "failure_ids": ["tests/test_calc.py::test_total_rejects_negative_values"],
+                }
+            ),
+            encoding="utf-8",
+        )
+        return {}
+
+    monkeypatch.setattr(diagnosis_server, "diagnose", blocked)
+    assert client.post("/api/diagnose").status_code == 202
+    assert started.wait(2)
+    assert client.post("/api/diagnose").status_code == 409
+    release.set()
+    service = app.state.diagnosis_service
+    service._thread.join(timeout=5)
+    service.auto_after_tests()
+    assert calls == ["started"]
+
+
+def test_mcp_diagnosis_returns_patch(
+    fake_server: FakeServer,
+    failing_project: tuple[Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from encomm_synapse.llm import config as llm_config
+    from encomm_synapse.mcp_server import create_mcp_server
+
+    root, state = failing_project
+    directory = tmp_path / "user-config"
+    monkeypatch.setattr(llm_config, "default_config_dir", lambda: directory)
+    save_config(
+        LlmConfig(providers={"a": provider(fake_server, "a")}, roles=Roles(a="a")), directory
+    )
+    old = (root / "calc/core.py").read_text(encoding="utf-8")
+    fixed = old.replace('raise ValueError(f"negative value: {value}")', "return value")
+    patch = diff("calc/core.py", old, fixed)
+    fake_server.answers["a"] = [answer(patch=patch)]
+    server = create_mcp_server(root, state)
+    result = asyncio.run(server.call_tool("synapse_diagnose", {}))
+    assert isinstance(result, CallToolResult)
+    assert result.structured_content is not None
+    assert result.structured_content["result"]["status"] == "verified"
+    assert result.structured_content["patch"] == patch
+    client = TestClient(create_app(root, state, config_dir=directory))
+    identifier = result.structured_content["result"]["id"]
+    assert client.get(f"/api/diagnoses/{identifier}").json()["status"] == "verified"
+    response = client.get(f"/api/diagnoses/{identifier}/patch")
+    assert response.text == patch
+    assert response.headers["content-type"].startswith("text/x-diff")

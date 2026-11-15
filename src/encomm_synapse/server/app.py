@@ -17,6 +17,7 @@ from encomm_synapse.analysis import suspects
 from encomm_synapse.live import LiveIndexer
 from encomm_synapse.model import Edge, Node, NodeChange
 from encomm_synapse.paths import db_path
+from encomm_synapse.server.diagnosis import DiagnosisService, install_diagnosis_api
 from encomm_synapse.server.security import guard_websocket, install_http_guard
 from encomm_synapse.server.tests import TestService, install_test_api
 from encomm_synapse.store import Store
@@ -55,6 +56,7 @@ def create_app(
     state_dir: Path,
     live: LiveIndexer | None = None,
     allowed_hosts: list[str] | None = None,
+    config_dir: Path | None = None,
 ) -> FastAPI:
     """Build the application for ``root``, reading state from ``state_dir``.
 
@@ -64,6 +66,8 @@ def create_app(
 
     hosts = list(allowed_hosts) if allowed_hosts is not None else None
     service = TestService(root, state_dir)
+    diagnosis_service = DiagnosisService(root, state_dir, config_dir)
+    service.on_finished = diagnosis_service.auto_after_tests
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -78,6 +82,7 @@ def create_app(
 
     app = FastAPI(title="SYNAPSE", version=encomm_synapse.__version__, lifespan=lifespan)
     app.state.test_service = service
+    app.state.diagnosis_service = diagnosis_service
     app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
     if hosts is not None:
         install_http_guard(app, hosts)
@@ -95,6 +100,7 @@ def create_app(
         live.on_changes = notify_tests
 
     install_test_api(app, service)
+    install_diagnosis_api(app, diagnosis_service)
 
     @app.get("/")
     def index_page() -> FileResponse:

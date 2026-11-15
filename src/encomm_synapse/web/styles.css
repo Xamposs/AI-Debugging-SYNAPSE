@@ -1257,3 +1257,10 @@ dialog#add-dialog::backdrop {
 .dialog-foot .status.error {
   color: var(--red);
 }
+
+.diagnosis-dialog { width: min(800px, 92vw); max-height: 88vh; overflow: auto; }
+.diagnosis-dialog pre { max-height: 300px; overflow: auto; white-space: pre-wrap; }
+.diagnosis-dialog td { padding: 4px 10px; vertical-align: top; }
+.llm-fields { display: grid; gap: 8px; }
+.llm-fields label { display: grid; gap: 4px; }
+.llm-fields input:not([type="checkbox"]), .llm-fields select { width: 100%; }

@@ -83,3 +83,38 @@ synapse bench C:\path\to\project --scope kalhas/domain_packs/conformance_stockfl
 ```
 
 See `docs/decisions/ADR-001-synapse-architecture.md` for the architecture.
+
+## LLM diagnosis
+
+Configure providers in the hub's **LLM settings**, or in the user-level `llm.json`
+under `%LOCALAPPDATA%/synapse` on Windows or `$XDG_STATE_HOME/synapse` elsewhere.
+Keep API keys in environment variables; the settings file stores their variable names.
+Diagnosis sends source and failure context to the endpoints you configure, so choose
+providers appropriate for that source. It runs two models independently, checks proposed
+patches in project copies, asks for reviews if needed, and can consult an arbiter.
+Tests are the evidence for a verified fix. SYNAPSE shows and saves patches; it never
+applies them to the observed repository.
+
+```json
+{
+  "providers": {
+    "openai": {"kind": "openai", "base_url": "https://api.openai.com/v1", "model": "YOUR_MODEL", "api_key_env": "OPENAI_API_KEY"},
+    "anthropic": {"kind": "anthropic", "base_url": "https://api.anthropic.com", "model": "YOUR_MODEL", "api_key_env": "ANTHROPIC_API_KEY"},
+    "gemini": {"kind": "openai", "base_url": "https://generativelanguage.googleapis.com/v1beta/openai", "model": "YOUR_MODEL", "api_key_env": "GEMINI_API_KEY"},
+    "deepseek": {"kind": "openai", "base_url": "https://api.deepseek.com/v1", "model": "YOUR_MODEL", "api_key_env": "DEEPSEEK_API_KEY"},
+    "openrouter": {"kind": "openai", "base_url": "https://openrouter.ai/api/v1", "model": "YOUR_MODEL", "api_key_env": "OPENROUTER_API_KEY"},
+    "ollama": {"kind": "openai", "base_url": "http://127.0.0.1:11434/v1", "model": "YOUR_MODEL"},
+    "lmstudio": {"kind": "openai", "base_url": "http://127.0.0.1:1234/v1", "model": "YOUR_MODEL"}
+  },
+  "roles": {"a": "openai", "b": "anthropic", "arbiter": "ollama"},
+  "max_rounds": 2,
+  "timeout_s": 180,
+  "max_context_chars": 60000,
+  "auto_diagnose": false
+}
+```
+
+Choose installed or accessible model names and configure only the providers you intend
+to use. Run `synapse llm list`, `synapse llm test openai`, and
+`synapse diagnose PATH` (add `--json` or `--keep-work` as needed). Diagnosis artifacts,
+including the context actually sent, are stored outside the target in its state directory.

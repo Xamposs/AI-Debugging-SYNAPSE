@@ -485,11 +485,21 @@ class TestRunner:
         state_dir: Path,
         extra_pythonpath: Sequence[Path] = (),
         adapter_names: Sequence[str] | None = None,
+        excluded_env_values: Sequence[str] = (),
     ) -> None:
         self.root = root.resolve()
         self.state_dir = state_dir
         self.extra_pythonpath = tuple(extra_pythonpath)
         self.adapter_names = frozenset(adapter_names) if adapter_names is not None else None
+        self.excluded_env_values = tuple(value for value in excluded_env_values if value)
+
+    def process_environment(self) -> dict[str, str]:
+        """Copy the environment without configured secrets for isolated verification."""
+        return {
+            key: value
+            for key, value in os.environ.items()
+            if not any(secret in value for secret in self.excluded_env_values)
+        }
 
     def config(self) -> TestConfig:
         """Return the per-project test configuration."""
@@ -592,7 +602,7 @@ class TestRunner:
             plugin_dir = _install_plugin(self.state_dir)
 
         command, extra_env = adapter.resolve(junit, self.root)
-        env = dict(os.environ)
+        env = self.process_environment()
         env.update(extra_env)
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         if traced and plugin_dir is not None:

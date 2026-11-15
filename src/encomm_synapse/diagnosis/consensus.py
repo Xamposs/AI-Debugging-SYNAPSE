@@ -1,0 +1,364 @@
+"""Independent diagnoses, test-backed patch comparison, review and arbitration."""
+
+from __future__ import annotations
+
+import json
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from encomm_synapse.analysis import current_test_state
+from encomm_synapse.diagnosis.context import build_context
+from encomm_synapse.diagnosis.verify import verify_patch
+from encomm_synapse.llm.client import LlmError, complete
+from encomm_synapse.llm.config import LlmConfig, Provider, redact, secrets
+from encomm_synapse.paths import db_path
+from encomm_synapse.store import Store
+
+SYSTEM_RULES = """Answer with one JSON object only:
+{"root_cause_node": "<node id from the context>", "explanation": "...", "confidence": 0.0,
+"patch": "<unified diff with a/ and b/ paths, or empty>"}.
+Tests define correct behaviour. Never change, delete or weaken a test;
+a patch touching a test file is rejected.
+Make the smallest patch that fixes the root cause, not the symptom.
+In a review round you see the other model's answer and real test results of both patches;
+keep or change your answer on evidence and say which in explanation."""
+RETRY = (
+    "Your previous answer was not valid JSON for the schema; "
+    "answer again with the JSON object only."
+)
+
+
+class Answer(BaseModel):
+    """The constrained part of a model response."""
+
+    model_config = ConfigDict(extra="ignore")
+    root_cause_node: str = Field(min_length=1)
+    explanation: str
+    confidence: float = Field(ge=0, le=1)
+    patch: str
+    choice: str | None = None
+
+
+def parse_answer(text: str) -> Answer:
+    """Read the first balanced JSON object, respecting strings and escape sequences."""
+    start = text.find("{")
+    if start < 0:
+        raise ValueError("no JSON object")
+    depth = 0
+    in_string = False
+    escaped = False
+    for pos in range(start, len(text)):
+        char = text[pos]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return Answer.model_validate_json(text[start : pos + 1])
+    raise ValueError("unclosed JSON object")
+
+
+def _ask(
+    provider: Provider,
+    user: str,
+    timeout: float,
+    deadline: float,
+    valid_nodes: set[str] | None = None,
+) -> dict[str, Any]:
+    started = time.monotonic()
+    for attempt in range(2):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return {"error": "diagnosis time budget exceeded", "verdict": "invalid"}
+        try:
+            text = complete(
+                provider,
+                SYSTEM_RULES,
+                user + ("\n\n" + RETRY if attempt else ""),
+                min(timeout, remaining),
+            )
+            answer = parse_answer(text)
+            if valid_nodes is not None and answer.root_cause_node not in valid_nodes:
+                raise ValueError("root cause is not in context")
+            return {
+                **answer.model_dump(),
+                "duration_ms": int((time.monotonic() - started) * 1000),
+                "usage": getattr(text, "usage", {}),
+            }
+        except (ValidationError, ValueError):
+            if attempt:
+                return {
+                    "error": "invalid JSON answer",
+                    "verdict": "invalid",
+                    "duration_ms": int((time.monotonic() - started) * 1000),
+                }
+        except LlmError as exc:
+            return {
+                "error": str(exc),
+                "verdict": "invalid",
+                "duration_ms": int((time.monotonic() - started) * 1000),
+            }
+    return {"error": "invalid JSON answer", "verdict": "invalid"}
+
+
+def _changed_lines(patch: str) -> int:
+    return sum(
+        1
+        for line in patch.splitlines()
+        if line.startswith(("+", "-")) and not line.startswith(("+++", "---"))
+    )
+
+
+def _sanitize(value: Any, secret_values: list[str]) -> Any:
+    if isinstance(value, str):
+        return redact(value, secret_values)
+    if isinstance(value, list):
+        return [_sanitize(item, secret_values) for item in value]
+    if isinstance(value, dict):
+        return {
+            redact(str(key), secret_values): _sanitize(item, secret_values)
+            for key, item in value.items()
+        }
+    return value
+
+
+def diagnose(
+    root: Path,
+    state: Path,
+    config: LlmConfig,
+    *,
+    diagnosis_id: str | None = None,
+    keep_work: bool = False,
+) -> dict[str, Any]:
+    """Run the consensus protocol synchronously and persist its redacted evidence."""
+    started = time.monotonic()
+    deadline = started + config.timeout_s * (2 + 2 * config.max_rounds + 1)
+    if not config.roles.a:
+        raise ValueError("roles.a must name a configured provider")
+    root, state = root.resolve(), state.resolve()
+    if state == root or state.is_relative_to(root):
+        raise ValueError("diagnosis state directory must be outside the target")
+    identifier = diagnosis_id or uuid.uuid4().hex[:16]
+    if not identifier.isalnum():
+        raise ValueError("invalid diagnosis id")
+    directory = state / "diagnosis" / identifier
+    directory.mkdir(parents=True, exist_ok=False)
+    hidden = secrets(config)
+    failure_ids = sorted(str(item["test_id"]) for item in current_test_state(state).failures)
+    context = redact(build_context(root, state, config.max_context_chars), hidden)[
+        : config.max_context_chars
+    ]
+    (directory / "context.md").write_text(context, encoding="utf-8", newline="\n")
+    roles = {role: name for role, name in config.roles.model_dump().items() if name}
+    history: list[dict[str, Any]] = []
+
+    def event(kind: str, payload: dict[str, Any]) -> None:
+        with Store(db_path(state)) as store:
+            store.append_event(kind, _sanitize(payload, hidden))
+
+    event(
+        "diagnosis.started",
+        {
+            "id": identifier,
+            "roles": {
+                role: {"provider": name, "model": config.providers[name].model}
+                for role, name in roles.items()
+            },
+        },
+    )
+    with Store(db_path(state)) as store:
+        valid_nodes = {node.id for node in store.nodes() if node.id in context}
+
+    def verify(record: dict[str, Any], role: str, round_number: int) -> dict[str, Any]:
+        record = _sanitize(record, hidden)
+        record.update(
+            {
+                "role": role,
+                "round": round_number,
+                "provider": roles[role],
+                "model": config.providers[roles[role]].model,
+            }
+        )
+        record = _sanitize(record, hidden)
+        node = record.get("root_cause_node")
+        if "error" not in record and (node not in valid_nodes or node not in context):
+            record.update(
+                {
+                    "error": "root_cause_node is not an indexed node in the context",
+                    "verdict": "invalid",
+                }
+            )
+        if "error" not in record and role == "arbiter" and record.get("choice") in {"a", "b"}:
+            record["verdict"] = "not_run"
+        elif "error" not in record:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                verification = {"verdict": "unverified", "output": "diagnosis time budget exceeded"}
+            else:
+                verification = verify_patch(
+                    root,
+                    state,
+                    directory,
+                    role,
+                    round_number,
+                    record["patch"],
+                    timeout=min(config.timeout_s, remaining),
+                    keep_work=keep_work,
+                    secret_values=tuple(hidden),
+                )
+            record.update(_sanitize(verification, hidden))
+        history.append(record)
+        event(
+            "diagnosis.answer",
+            {
+                "id": identifier,
+                "role": role,
+                "round": round_number,
+                "root_cause_node": record.get("root_cause_node"),
+                "confidence": record.get("confidence"),
+                "verdict": record.get("verdict"),
+            },
+        )
+        (directory / "answers.json").write_text(
+            json.dumps(history, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n"
+        )
+        return record
+
+    def ask_round(
+        role_names: list[str], round_number: int, prompts: dict[str, str]
+    ) -> dict[str, dict[str, Any]]:
+        with ThreadPoolExecutor(max_workers=len(role_names)) as pool:
+            futures = {
+                role: pool.submit(
+                    _ask,
+                    config.providers[roles[role]],
+                    prompts[role],
+                    config.timeout_s,
+                    deadline,
+                    valid_nodes,
+                )
+                for role in role_names
+            }
+            answers = {role: futures[role].result() for role in role_names}
+        return {role: verify(answers[role], role, round_number) for role in role_names}
+
+    participants: list[str] = [role for role in ("a", "b") if role in roles]
+    latest = ask_round(participants, 0, {role: context for role in participants})
+    winner: dict[str, Any] | None = None
+    status = "unverified"
+
+    def fixed_choice(records: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
+        fixed = [
+            records[role]
+            for role in ("a", "b")
+            if role in records and records[role].get("verdict") == "fixed"
+        ]
+        return (
+            min(fixed, key=lambda item: (_changed_lines(item["patch"]), item["role"]))
+            if fixed
+            else None
+        )
+
+    winner = fixed_choice(latest)
+    review_count = config.max_rounds if len(participants) == 2 else 1
+    for round_number in range(1, review_count + 1):
+        if winner is not None or time.monotonic() >= deadline:
+            break
+        prompts: dict[str, str] = {
+            role: context
+            + "\n\n# Previous answers and verification results\n"
+            + json.dumps(latest, ensure_ascii=False)
+            + "\nReview your answer on the evidence."
+            for role in participants
+        }
+        latest = ask_round(participants, round_number, prompts)
+        winner = fixed_choice(latest)
+    if winner is not None:
+        agree = (
+            len(participants) == 2
+            and latest["a"].get("root_cause_node") == latest["b"].get("root_cause_node")
+            and latest["a"].get("root_cause_node") is not None
+        )
+        status = "agreed_verified" if agree else "verified"
+    elif len(participants) == 1:
+        winner = latest["a"]
+        status = "unverified"
+    else:
+        a, b = latest["a"], latest["b"]
+        valid = [record for record in (a, b) if "error" not in record]
+        same = a.get("root_cause_node") is not None and a.get("root_cause_node") == b.get(
+            "root_cause_node"
+        )
+        if len(valid) == 1:
+            winner, status = valid[0], "unverified"
+        elif same:
+            order = {"partial": 0, "no_effect": 1}
+            winner = min(
+                [a, b], key=lambda item: (order.get(str(item.get("verdict")), 2), item["role"])
+            )
+            status = "agreed_unverified"
+        elif "arbiter" in roles and time.monotonic() < deadline:
+            prompt = (
+                context
+                + "\n\n# Answers and all verification results\n"
+                + json.dumps(history, ensure_ascii=False)
+                + '\nChoose "a", "b", or "own" in the choice field.'
+            )
+            arbiter = ask_round(["arbiter"], review_count + 1, {"arbiter": prompt})["arbiter"]
+            if arbiter.get("verdict") == "fixed":
+                winner, status = arbiter, "verified"
+            elif arbiter.get("choice") in {"a", "b"} and "error" not in arbiter:
+                winner, status = latest[arbiter["choice"]], "arbitrated"
+            elif arbiter.get("choice") == "own" and "error" not in arbiter:
+                winner, status = arbiter, "arbitrated"
+            else:
+                status = "disagreed"
+        else:
+            status = "disagreed"
+
+    patch = winner.get("patch", "") if winner else ""
+    if patch:
+        (directory / "winner.patch").write_text(patch, encoding="utf-8", newline="\n")
+    result: dict[str, Any] = _sanitize(
+        {
+            "id": identifier,
+            "status": status,
+            "winner": winner.get("role") if winner else None,
+            "root_cause_node": winner.get("root_cause_node") if winner else None,
+            "explanation": winner.get("explanation") if winner else None,
+            "patch_path": str(directory / "winner.patch") if patch else None,
+            "patch_changed_lines": _changed_lines(patch),
+            "failure_ids": failure_ids,
+            "answers": history,
+            "duration_ms": int((time.monotonic() - started) * 1000),
+        },
+        hidden,
+    )
+    (directory / "result.json").write_text(
+        json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n"
+    )
+    event(
+        "diagnosis.finished",
+        {
+            "id": identifier,
+            "status": status,
+            "winner": result["winner"],
+            "root_cause_node": result["root_cause_node"],
+            "patch_changed_lines": result["patch_changed_lines"],
+        },
+    )
+    return result

@@ -1,0 +1,162 @@
+"""Validated, atomic user-level configuration for diagnosis providers."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import tempfile
+from pathlib import Path
+from typing import Literal
+from urllib.parse import urlsplit
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from encomm_synapse.paths import default_config_dir
+
+MASK = "••••"
+
+
+class Provider(BaseModel):
+    """One explicitly configured HTTP endpoint."""
+
+    model_config = ConfigDict(extra="forbid")
+    kind: Literal["openai", "anthropic"]
+    base_url: str
+    model: str = Field(min_length=1)
+    api_key: str | None = None
+    api_key_env: str | None = None
+    headers: dict[str, str] = Field(default_factory=dict)
+    max_tokens: int | None = Field(default=None, gt=0)
+
+    @field_validator("base_url")
+    @classmethod
+    def check_url(cls, value: str) -> str:
+        parsed = urlsplit(value)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise ValueError("base_url must be an HTTP(S) URL")
+        if parsed.username or parsed.password or parsed.query or parsed.fragment:
+            raise ValueError("base_url must not contain credentials, a query or fragment")
+        return value.rstrip("/")
+
+    def key(self) -> str | None:
+        """Resolve an environment key in preference to a stored literal."""
+        return (os.environ.get(self.api_key_env) if self.api_key_env else None) or self.api_key
+
+
+class Roles(BaseModel):
+    """Provider names assigned to independent models and optional arbiter."""
+
+    model_config = ConfigDict(extra="forbid")
+    a: str | None = None
+    b: str | None = None
+    arbiter: str | None = None
+
+
+class LlmConfig(BaseModel):
+    """Per-user diagnosis configuration."""
+
+    model_config = ConfigDict(extra="forbid")
+    providers: dict[str, Provider] = Field(default_factory=dict)
+    roles: Roles = Field(default_factory=Roles)
+    max_rounds: int = Field(default=2, ge=0, le=10)
+    timeout_s: float = Field(default=180, gt=0)
+    max_context_chars: int = Field(default=60000, ge=1)
+    auto_diagnose: bool = False
+
+    @model_validator(mode="after")
+    def check_roles(self) -> LlmConfig:
+        for role, name in self.roles.model_dump().items():
+            if name is not None and name not in self.providers:
+                raise ValueError(f"roles.{role} refers to an unknown provider")
+        if self.roles.b and not self.roles.a:
+            raise ValueError("roles.a is required when roles.b is set")
+        if self.roles.arbiter and not self.roles.b:
+            raise ValueError("roles.b is required when roles.arbiter is set")
+        return self
+
+
+def load_config(config_dir: Path | None = None) -> LlmConfig:
+    """Read configuration; a missing file means no providers are configured."""
+    path = (config_dir or default_config_dir()) / "llm.json"
+    if not path.exists():
+        return LlmConfig()
+    return LlmConfig.model_validate_json(path.read_text(encoding="utf-8"))
+
+
+def save_config(config: LlmConfig, config_dir: Path | None = None) -> None:
+    """Atomically replace the user configuration, with owner-only permissions."""
+    directory = config_dir or default_config_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=".llm.", suffix=".tmp", dir=directory)
+    temporary = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
+            stream.write(config.model_dump_json(indent=2) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, directory / "llm.json")
+    except BaseException:
+        with contextlib.suppress(OSError):
+            temporary.unlink()
+        raise
+
+
+def mask(value: str | None) -> str | None:
+    """Mask a secret without revealing a complete short secret."""
+    if not value:
+        return value
+    return MASK + (value[-4:] if len(value) > 4 else "")
+
+
+def public_config(config: LlmConfig) -> dict[str, object]:
+    """Return a configuration suitable for browser/API use."""
+    data = config.model_dump(mode="json")
+    for name, provider in config.providers.items():
+        data["providers"][name]["api_key"] = mask(provider.api_key)
+        data["providers"][name]["headers"] = {k: mask(v) for k, v in provider.headers.items()}
+    hidden = secrets(config)
+
+    def clean(value: object) -> object:
+        if isinstance(value, str):
+            return redact(value, hidden)
+        if isinstance(value, dict):
+            return {redact(str(key), hidden): clean(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [clean(item) for item in value]
+        return value
+
+    return {str(key): clean(value) for key, value in data.items()}
+
+
+def merge_masks(raw: dict[str, object], old: LlmConfig) -> LlmConfig:
+    """Preserve stored secrets when a browser submits the displayed masks."""
+    copied = json.loads(json.dumps(raw))
+    providers = copied.get("providers", {})
+    if isinstance(providers, dict):
+        for name, item in providers.items():
+            if not isinstance(item, dict) or name not in old.providers:
+                continue
+            previous = old.providers[name]
+            if isinstance(item.get("api_key"), str) and item["api_key"].startswith(MASK):
+                item["api_key"] = previous.api_key
+            headers = item.get("headers")
+            if isinstance(headers, dict):
+                for key, value in headers.items():
+                    if isinstance(value, str) and value.startswith(MASK):
+                        headers[key] = previous.headers.get(key, "")
+    return LlmConfig.model_validate(copied)
+
+
+def secrets(config: LlmConfig) -> list[str]:
+    """Collect configured secret values for output redaction."""
+    values = {value for p in config.providers.values() for value in [p.api_key, p.key()] if value}
+    values.update(value for p in config.providers.values() for value in p.headers.values() if value)
+    return sorted(values, key=len, reverse=True)
+
+
+def redact(text: str, values: list[str]) -> str:
+    """Remove configured secret values from arbitrary model and tool output."""
+    for value in values:
+        text = text.replace(value, "[REDACTED]")
+    return text

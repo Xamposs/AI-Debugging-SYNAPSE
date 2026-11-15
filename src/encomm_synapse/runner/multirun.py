@@ -136,7 +136,7 @@ def run_adapters(
                 _, extra_env = adapter.resolve(
                     junit, runner.root, state, shadow or state / "shadow", Path(trx_name)
                 )
-                env = dict(os.environ)
+                env = runner.process_environment()
                 env.update(extra_env)
                 env["PYTHONDONTWRITEBYTECODE"] = "1"
                 if adapter.name == "pytest" and _supports_tracing(adapter.python):

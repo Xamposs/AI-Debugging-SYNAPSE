@@ -1,0 +1,85 @@
+"""Minimal HTTP clients for configured OpenAI-compatible and Anthropic endpoints."""
+
+from __future__ import annotations
+
+import json
+import urllib.error
+import urllib.request
+from typing import Any
+
+from encomm_synapse.llm.config import Provider, redact
+
+
+class LlmError(RuntimeError):
+    """A provider could not return a usable answer."""
+
+
+class Completion(str):
+    """Text with any numeric token usage returned by the provider."""
+
+    usage: dict[str, int]
+
+    def __new__(cls, text: str, usage: dict[str, int]) -> Completion:
+        instance = super().__new__(cls, text)
+        instance.usage = usage
+        return instance
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+def complete(provider: Provider, system: str, user: str, timeout: float) -> str:
+    """Send one request; redirects are refused to keep credentials at the configured endpoint."""
+    key = provider.key()
+    headers = {"content-type": "application/json", **provider.headers}
+    if provider.kind == "openai":
+        endpoint = provider.base_url + "/chat/completions"
+        if key:
+            headers["Authorization"] = "Bearer " + key
+        body: dict[str, Any] = {
+            "model": provider.model,
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+            "temperature": 0,
+        }
+        if provider.max_tokens is not None:
+            body["max_tokens"] = provider.max_tokens
+    else:
+        endpoint = provider.base_url + "/v1/messages"
+        if key:
+            headers["x-api-key"] = key
+        headers["anthropic-version"] = "2023-06-01"
+        body = {
+            "model": provider.model,
+            "max_tokens": provider.max_tokens or 8192,
+            "system": system,
+            "messages": [{"role": "user", "content": user}],
+        }
+    values = [value for value in [key, *provider.headers.values()] if value]
+    try:
+        request = urllib.request.Request(
+            endpoint, json.dumps(body).encode("utf-8"), headers=headers, method="POST"
+        )
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+        with opener.open(request, timeout=timeout) as response:
+            raw = json.loads(response.read().decode("utf-8"))
+        if provider.kind == "openai":
+            result = raw["choices"][0]["message"]["content"]
+        else:
+            result = "".join(
+                block.get("text", "") for block in raw["content"] if block.get("type") == "text"
+            )
+        if not isinstance(result, str):
+            raise ValueError("answer was not text")
+        raw_usage = raw.get("usage", {})
+        usage = (
+            {str(name): amount for name, amount in raw_usage.items() if isinstance(amount, int)}
+            if isinstance(raw_usage, dict)
+            else {}
+        )
+        return Completion(redact(result, values), usage)
+    except urllib.error.HTTPError as exc:
+        raise LlmError(f"provider HTTP {exc.code}") from None
+    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
+        raise LlmError(redact(f"provider request failed: {exc}", values)) from None

@@ -72,6 +72,7 @@ const state = {
     coverageNodes: 0,
   },
   suspects: [],
+  diagnosisNode: null,
   nodePaths: new Map(),
   lastFailureDraw: 0,
 };
@@ -469,6 +470,13 @@ function drawNodes(view, geo, now, touched) {
     ctx.beginPath();
     ctx.arc(geom.x, geom.y, geom.r + 3, 0, Math.PI * 2);
     ctx.stroke();
+    if (node.id === state.diagnosisNode) {
+      ctx.strokeStyle = "#d8b4fe";
+      ctx.lineWidth = 3 / state.zoom;
+      ctx.beginPath();
+      ctx.arc(geom.x, geom.y, geom.r + 13, 0, Math.PI * 2);
+      ctx.stroke();
+    }
     ctx.fillStyle = color;
     ctx.beginPath();
     ctx.arc(geom.x, geom.y, Math.max(2, geom.r * 0.45), 0, Math.PI * 2);
@@ -1300,6 +1308,9 @@ function memberForChange(change) {
 }
 
 function handleEvent(event) {
+  if (event.type.startsWith("diagnosis.") && window.onDiagnosisEvent) {
+    window.onDiagnosisEvent(event);
+  }
   if (event.type === "graph.indexed") {
     state.summary = event.payload || null;
     updateStats();

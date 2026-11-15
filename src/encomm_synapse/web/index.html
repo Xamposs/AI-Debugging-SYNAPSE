@@ -16,6 +16,7 @@
         <span class="coverage" id="test-last"></span>
         <button class="btn" id="test-run" type="button">Run tests</button>
         <button class="btn" id="test-map" type="button">Map tests</button>
+        <button class="btn" id="diagnose-open" type="button">Diagnose</button>
         <button class="auto" id="test-auto" type="button" aria-pressed="false">auto</button>
         <span class="coverage" id="coverage">coverage 0 tests</span>
       </div>
@@ -125,6 +126,18 @@
       </div>
     </main>
 
+    <dialog id="diagnosis-dialog" class="diagnosis-dialog">
+      <div class="dialog-head"><span>DIAGNOSIS</span><button id="diagnosis-close" type="button">×</button></div>
+      <div class="dialog-body" id="diagnosis-body">
+        <p id="diagnosis-status">Run a diagnosis of the current failures.</p>
+        <p><button class="btn primary" id="diagnosis-start" type="button">Start diagnosis</button></p>
+        <details><summary>Rules sent to models</summary><pre id="diagnosis-rules"></pre></details>
+        <div id="diagnosis-events" aria-live="polite"></div>
+        <div id="diagnosis-result"></div>
+      </div>
+    </dialog>
+
     <script src="static/app.js"></script>
+    <script src="static/diagnosis.js"></script>
   </body>
 </html>

@@ -155,6 +155,11 @@ Python 3.12 with `uv`, `src/` layout, pydantic v2, FastAPI, SQLite (stdlib `sqli
   patch is verified by running the tests in a copy; the models review each other when no patch is
   proven; an arbiter decides a remaining disagreement. Tests outrank opinions. Patches are never
   applied to the target.
+- **Isolation boundary (accepted after P2A/P2B review).** SYNAPSE guarantees its own behaviour:
+  it writes nothing into the target, redirects every artifact it controls, and sends model requests
+  only to configured endpoints. The project's own test and build code (and wrappers such as
+  `gradlew`) is the user's code and runs exactly as it would when the user runs the tests by
+  hand; SYNAPSE does not sandbox it. LLM patches run only in copies.
 
 ## Delivered slices
 
@@ -170,6 +175,8 @@ Python 3.12 with `uv`, `src/` layout, pydantic v2, FastAPI, SQLite (stdlib `sqli
 | S08 | Import-aware Python call resolution |
 | S09 | Mutation benchmark |
 | S10 | Combined suspect ranking, covered-only benchmark sampling |
+| P2A | Test runners for jest, Maven, Gradle, Go, Cargo, CMake/CTest, RSpec, .NET; shadow copies |
+| P2B | LLM providers, diagnosis, two-model consensus with test-verified patches and an arbiter |
 
 ## Consequences
 

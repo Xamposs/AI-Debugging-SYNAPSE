@@ -341,4 +341,42 @@ def create_mcp_server(root: Path, state_dir: Path) -> MCPServer[Any]:
         """
         return _run_tests(target, state_dir, selection)
 
+    def synapse_diagnose() -> dict[str, Any]:
+        """Run diagnosis and return its result and winning patch, if any."""
+        from encomm_synapse.diagnosis.consensus import diagnose
+        from encomm_synapse.llm.config import load_config, redact, secrets
+
+        try:
+            config = load_config()
+        except (OSError, ValueError):
+            return {"error": "invalid LLM configuration"}
+        try:
+            result = diagnose(target, state_dir, config)
+            patch = (
+                Path(result["patch_path"]).read_text(encoding="utf-8")
+                if result["patch_path"]
+                else ""
+            )
+            return {"result": result, "patch": patch}
+        except (OSError, RuntimeError, ValueError) as exc:
+            return {"error": redact(str(exc), secrets(config))}
+
+    def synapse_diagnosis() -> dict[str, Any]:
+        """Return the latest completed diagnosis for this project."""
+        from encomm_synapse.server.diagnosis import DiagnosisService
+
+        results = DiagnosisService(target, state_dir).results()
+        return results[0] if results else {"error": "no diagnosis"}
+
+    # Preserve the original read-only tool inventory when no model is configured.
+    from encomm_synapse.llm.config import load_config
+
+    try:
+        configured = load_config().roles.a is not None
+    except (OSError, ValueError):
+        configured = False
+    if configured:
+        server.tool()(synapse_diagnose)
+        server.tool()(synapse_diagnosis)
+
     return server
