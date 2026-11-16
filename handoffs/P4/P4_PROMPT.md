@@ -28,7 +28,7 @@ time, the report says which sections are complete.
 
 ## §0 Preflight (read-only)
 
-1. `git log -1 --format=%s` → `P3B: hunk search, fast verification, measured protocol, doctor`.
+1. `git log -1 --format=%s` → `P4 amended after block; P5 inputs`.
 2. `git status --short` → empty.
 3. `uv run pytest` passes.
 
@@ -36,9 +36,14 @@ time, the report says which sections are complete.
 
 To say *what* a change was, SYNAPSE must keep the before/after text.
 
-- On indexing and on every watcher change, store the content of changed text files (≤ 1 MB) as
-  content-addressed blobs (`sha256`, zlib-compressed) in `state_dir/blobs/`; a table
-  `file_versions(seq, path, blob_sha | NULL for deleted)` links them to the `file.changed` event.
+- **Amended by the reviewer after the first attempt was blocked** (S01/S02 acceptance tests pin
+  that indexing passes produce exactly one `graph.indexed` event each; they stay unchanged).
+  Snapshots **never add events**. On every indexing pass and every watcher pass, store the content
+  of new or changed text files (≤ 1 MB) as content-addressed blobs (`sha256`, zlib-compressed) in
+  `state_dir/blobs/`; a table `file_versions(seq, path, blob_sha | NULL for deleted)` links each
+  version to the `seq` of the event that already records that pass (`graph.indexed` for an indexing
+  pass, `file.changed` / `node.changed` for a watcher pass). The first indexing pass snapshots every
+  indexed text file, which gives every later change its "before" version.
 - `node.changed` payloads gain `before_sha` / `after_sha` of the file versions.
 - `change_diff(state, seq)` returns the unified diff of that change limited to the node's lines.
 - Retention: a size cap (default 300 MB, `state.json` setting); when exceeded, delete the oldest
@@ -110,6 +115,20 @@ preceded it.
 - README section "Make your agent check its own work": a paragraph to paste into a project's
   `AGENTS.md` / `CLAUDE.md`: "Before you finish a task, call `synapse_check`. If it reports
   `broken`, fix the regressions it lists (or explain why the test is wrong) and call it again."
+
+## §5B Root cause outside the context (found by the reviewer in P3B)
+
+In the P3B benchmark one mutant could not be diagnosed: the mutated function was not in the context
+(it was neither on the failure path nor in the top 5 suspects), so both answers were rejected, and
+the record said `invalid JSON answer` although the JSON was valid.
+
+- The context also lists, without source, every node reachable from the failure-path nodes through
+  static calls within 2 steps and the top 15 suspects ("Other candidates: id, file:line").
+- `root_cause_node` may be **any indexed node**. If its source is not in the context, the model
+  gets one extra turn in the same round with that node's source appended ("Source you asked
+  about") and answers again; this turn does not count as a review round.
+- Rejection reasons are precise: `invalid_json`, `schema_error: <field>`, `unknown_node`,
+  `provider_error`. Tests for each.
 
 ## §6 Tests
 
