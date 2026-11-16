@@ -16,18 +16,18 @@ from typing import Any
 
 from encomm_synapse.diagnosis.consensus import diagnose
 from encomm_synapse.diagnosis.verify import patch_paths
-from encomm_synapse.llm.config import LlmConfig
+from encomm_synapse.llm.config import LlmConfig, mode_options, select_mode
 
 
 def expected_calls(config: LlmConfig, mode: str, max_mutants: int) -> int:
     """Return the maximum requests, including retries, reviews and arbitration."""
-    single = 4  # Initial answer and one review; each can be retried once.
-    participants = 1 + bool(config.roles.b)
-    rounds = config.max_rounds if config.roles.b else 1
-    consensus = 2 * (participants * (1 + rounds) + bool(config.roles.arbiter))
-    return max_mutants * (
-        single if mode == "single" else consensus + (single if mode == "compare" else 0)
+    options = mode_options(config)
+    modes = (
+        [name for name, info in options.items() if info["available"]]
+        if mode == "compare"
+        else [select_mode(config) if mode == "consensus" else select_mode(config, mode)]
     )
+    return max_mutants * sum(int(options[name]["max_calls"]) for name in modes)
 
 
 def _function_source(source: str, identity: str) -> str | None:
@@ -139,12 +139,10 @@ def measure(
     """Diagnose one detected mutant and inspect the winner's canonical patch."""
     if callback is not None:
         callback({**mutant, "mode": mode, "work_root": str(root), "work_state": str(state)})
-    chosen = config.model_copy(deep=True)
-    if mode == "single":
-        chosen.roles.b = None
-        chosen.roles.arbiter = None
     started = time.perf_counter()
-    result = diagnose(root, state, chosen)
+    result = diagnose(
+        root, state, config, mode=select_mode(config) if mode == "consensus" else mode
+    )
     seconds = time.perf_counter() - started
     answers = result["answers"]
     winner: dict[str, Any] = next(
@@ -164,7 +162,7 @@ def measure(
         "status": result["status"],
         "winner_verdict": winner.get("verdict"),
         "root_found": result.get("root_cause_node") == mutant["node_id"],
-        "fixed": winner.get("verdict") == "fixed",
+        "fixed": winner.get("verdict") in {"fixed", "fixed_with_repro"},
         "restores_original": _restores_original(
             root,
             report_dir / ("check-" + result["id"]),
@@ -203,14 +201,16 @@ def summarize(records: list[dict[str, Any]], modes: list[str]) -> dict[str, Any]
             "mean_seconds": sum(item["seconds"] for item in items) / count if count else None,
             "status_distribution": dict(sorted(Counter(item["status"] for item in items).items())),
         }
-    comparison: dict[str, list[str]] = {}
-    if set(modes) == {"single", "consensus"}:
-        fixed = {
-            mode: {item["mutant_id"] for item in records if item["mode"] == mode and item["fixed"]}
-            for mode in modes
-        }
+    comparison: dict[str, Any] = {}
+    if len(modes) > 1:
         comparison = {
-            "consensus_only": sorted(fixed["consensus"] - fixed["single"]),
-            "single_only": sorted(fixed["single"] - fixed["consensus"]),
+            "per_mutant": {
+                mutant: {
+                    item["mode"]: {"status": item["status"], "verdict": item.get("winner_verdict")}
+                    for item in records
+                    if item["mutant_id"] == mutant
+                }
+                for mutant in sorted({str(item["mutant_id"]) for item in records})
+            }
         }
     return {"modes": summaries, "comparison": comparison, "mutants": records}

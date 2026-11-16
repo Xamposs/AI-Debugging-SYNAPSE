@@ -346,6 +346,8 @@ body {
   top: 16px;
   width: 290px;
   padding: 14px;
+  max-height: calc(100% - 32px);
+  overflow-y: auto;
 }
 
 .panel.hidden,
@@ -1327,6 +1329,7 @@ dialog#add-dialog::backdrop {
 }
 
 .diagnosis-dialog { width: min(1000px, 92vw); max-height: 88vh; overflow: auto; padding: 0; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--txt); }
+.diagnosis-dialog select { max-width: 100%; padding: 6px 8px; border: 1px solid var(--line); border-radius: 4px; background: #0b0d11; color: var(--txt); font: inherit; }
 .diagnosis-dialog pre { max-height: 300px; overflow: auto; white-space: pre-wrap; }
 .diagnosis-dialog th, .diagnosis-dialog td { padding: 4px 10px; vertical-align: top; }
 .llm-fields { display: grid; gap: 8px; }

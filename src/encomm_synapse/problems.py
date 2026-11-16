@@ -33,11 +33,15 @@ def problems(state: Path, root: Path | None = None) -> list[dict[str, Any]]:
             continue
         frames = failure.get("frames") or []
         node_id: str | None = None
+        has_non_test_frame = False
         for frame in reversed(frames):
             if not isinstance(frame, dict):
                 continue
             path, line = frame.get("path"), frame.get("line")
-            if not isinstance(path, str) or not isinstance(line, int) or _test_path(path):
+            if not isinstance(path, str) or _test_path(path):
+                continue
+            has_non_test_frame = True
+            if not isinstance(line, int):
                 continue
             candidates = [
                 node for node in by_path[path] if node.start_line <= line <= node.end_line
@@ -48,7 +52,7 @@ def problems(state: Path, root: Path | None = None) -> list[dict[str, Any]]:
         changes = failure.get("culprit_changes") or []
         if node_id:
             key = "node:" + node_id
-        elif not frames and changes:
+        elif not has_non_test_frame and changes:
             key = f"change:{changes[0]['seq']}:{changes[0]['id']}"
         else:
             key = "test:" + str(failure["test_id"])
@@ -68,6 +72,8 @@ def problems(state: Path, root: Path | None = None) -> list[dict[str, Any]]:
                 item["id"],
             )
         )
+        if node_id is None and changes:
+            node_id = str(changes[0]["id"])
         callers = len(
             {edge.src for edge in edges if edge.kind in {"calls", "http"} and edge.dst == node_id}
         )

@@ -59,6 +59,8 @@
           spellcheck="false"
           aria-label="Search the current view"
         />
+        <h4>CHANGED BUT UNTESTED</h4>
+        <div id="untested-list" aria-live="polite"></div>
         <h4>WHAT THE LINES MEAN</h4>
         <div class="legend">
           <i class="swatch solid gold"></i><span>calls</span><em id="legend-calls">0</em>
@@ -147,6 +149,7 @@
       <div class="dialog-head"><span>DIAGNOSIS</span><button id="diagnosis-close" type="button">×</button></div>
       <div class="dialog-body" id="diagnosis-body">
         <p id="diagnosis-status">Run a diagnosis of the current failures.</p>
+        <label>Diagnosis mode <select id="diagnosis-mode"></select></label>
         <p><button class="btn primary" id="diagnosis-start" type="button">Start diagnosis</button></p>
         <details><summary>Rules sent to models</summary><pre id="diagnosis-rules"></pre></details>
         <div id="diagnosis-events" aria-live="polite"></div>

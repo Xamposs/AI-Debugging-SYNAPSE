@@ -232,7 +232,7 @@ def test_unlisted_indexed_node_gets_source_followup_in_same_round(
     initial = build_context(root, state, 60000)
     node_id = "calc/hidden.py::hidden"
     assert node_id not in initial
-    fake_server.answers["a"] = [answer(node_id, "FIX"), answer(node_id, "FIX")]
+    fake_server.answers["a"] = [answer(node_id, "FIX")] * 4
     monkeypatch.setattr(
         consensus, "verify_patch", lambda *_args, **_kwargs: {"verdict": "fixed", "patch": ""}
     )
@@ -240,8 +240,8 @@ def test_unlisted_indexed_node_gets_source_followup_in_same_round(
     result = diagnose(root, state, config)
     assert result["root_cause_node"] == node_id
     assert result["answers"][0]["model_calls"] == 2
-    assert len(result["answers"]) == 1
-    messages = fake_server.requests[-1]["body"]["messages"]
+    assert len(result["answers"]) == 2
+    messages = fake_server.requests[1]["body"]["messages"]
     assert [message["role"] for message in messages] == ["system", "user", "assistant", "user"]
     assert "Source you asked about" in messages[-1]["content"]
     assert "def hidden" in messages[-1]["content"]
@@ -547,6 +547,113 @@ def test_consensus_decision_matrix(
     )
     result = diagnose(root, state, cfg)
     assert (result["status"], result["winner"]) == ("verified", "arbiter")
+
+
+def test_per_run_modes_and_panel_majority(
+    fake_server: FakeServer, failing_project: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from encomm_synapse.llm.config import mode_options, select_mode
+
+    root, state = failing_project
+    cfg = LlmConfig(
+        providers={name: provider(fake_server, name) for name in ("a", "b", "judge")},
+        roles=Roles(a="a", b="b", arbiter="judge"),
+        max_rounds=1,
+        timeout_s=10,
+    )
+    assert select_mode(cfg) == "pair_arbiter"
+    assert mode_options(cfg)["panel"]["max_calls"] == 18
+
+    def fake_verify(*args: Any, **kwargs: Any) -> dict[str, str]:
+        patch = args[5]
+        return {
+            "verdict": "fixed_with_repro"
+            if patch == "REPRO"
+            else "fixed"
+            if patch == "FIX"
+            else "partial"
+            if patch == "PART"
+            else "no_effect",
+            "patch": patch,
+        }
+
+    monkeypatch.setattr(consensus, "verify_patch", fake_verify)
+    one, two = "calc/core.py::checked", "calc/core.py::add_all"
+    fake_server.answers.update({"a": [answer(one, "FIX"), answer(one, "FIX")]})
+    result = diagnose(root, state, cfg, mode="single")
+    assert result["mode"] == "single"
+    assert result["status"] == "verified"
+    assert [(item["role"], item["round"]) for item in result["answers"]] == [("a", 0), ("a", 1)]
+
+    fake_server.answers.update({"a": [answer(one), answer(one)], "b": [answer(two), answer(two)]})
+    result = diagnose(root, state, cfg, mode="pair")
+    assert result["status"] == "disagreed"
+    assert {item["role"] for item in result["answers"]} == {"a", "b"}
+
+    fake_server.answers.update({"a": [answer(one, "FIX")], "b": [answer(two, "REPRO")]})
+    result = diagnose(root, state, cfg, mode="pair")
+    assert (result["status"], result["winner"]) == ("verified", "b")
+
+    fake_server.answers.update(
+        {
+            "a": [answer(one), answer(one)],
+            "b": [answer(one, "PART"), answer(one, "PART")],
+            "judge": [answer(two), answer(two)],
+        }
+    )
+    result = diagnose(root, state, cfg, mode="panel")
+    assert (result["status"], result["winner"], result["root_cause_node"]) == (
+        "majority_unverified",
+        "b",
+        one,
+    )
+    assert len(result["answers"]) == 6
+    for role in ("a", "b", "judge"):
+        requests = [item for item in fake_server.requests if item["body"]["model"] == role]
+        assert (
+            "Previous answers and verification results"
+            in requests[-1]["body"]["messages"][1]["content"]
+        )
+
+    cfg.roles.arbiter = None
+    with pytest.raises(ValueError, match="arbiter"):
+        diagnose(root, state, cfg, mode="panel")
+    assert select_mode(cfg) == "pair"
+
+
+def test_panel_no_majority_and_fixed_tie_break(
+    fake_server: FakeServer, failing_project: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, state = failing_project
+    cfg = LlmConfig(
+        providers={name: provider(fake_server, name) for name in ("a", "b", "judge")},
+        roles=Roles(a="a", b="b", arbiter="judge"),
+        timeout_s=10,
+    )
+    monkeypatch.setattr(
+        consensus,
+        "verify_patch",
+        lambda *args, **kwargs: {
+            "verdict": "fixed" if args[5] == "FIX" else "no_effect",
+            "patch": args[5],
+        },
+    )
+    ids = ("calc/core.py::checked", "calc/core.py::add_all", "calc/api.py::total")
+    fake_server.answers.update(
+        {
+            name: [answer(node), answer(node)]
+            for name, node in zip(("a", "b", "judge"), ids, strict=True)
+        }
+    )
+    result = diagnose(root, state, cfg, mode="panel")
+    assert result["status"] == "disagreed"
+    assert len(result["answers"]) == 6
+    fake_server.answers.update(
+        {name: [answer(node, "FIX")] for name, node in zip(("a", "b", "judge"), ids, strict=True)}
+    )
+    result = diagnose(root, state, cfg, mode="panel")
+    assert (result["status"], result["winner"]) == ("verified", "a")
+    assert len(result["answers"]) == 3
 
 
 def test_api_conflict_and_auto_diagnose_once(
@@ -1028,7 +1135,7 @@ def test_diagnosis_benchmark_modes(
         assert summary["restores_original_rate"] == 1
         assert summary["mean_tokens"] in (15, 30)
     if mode == "compare":
-        assert report.diagnosis["comparison"] == {"consensus_only": [], "single_only": []}
+        assert set(report.diagnosis["comparison"]["per_mutant"][site_id]) == {"single", "pair"}
     saved = json.loads((report.report_dir / "report.json").read_text(encoding="utf-8"))
     assert saved["diagnosis"] == report.diagnosis
     assert "## Diagnosis" in (report.report_dir / "report.md").read_text(encoding="utf-8")
@@ -1087,14 +1194,11 @@ def test_diagnosis_benchmark_review_and_comparison(
         before_diagnosis=script,
     )
     assert report.diagnosis is not None
-    assert report.diagnosis["modes"]["consensus"]["fixed_rate"] == (winner == "consensus")
+    assert report.diagnosis["modes"]["pair"]["fixed_rate"] == (winner == "consensus")
     assert report.diagnosis["modes"]["single"]["fixed_rate"] == (winner == "single")
-    assert report.diagnosis["modes"]["consensus"]["mean_calls"] == 4
-    assert report.diagnosis["modes"]["single"]["mean_calls"] == (2 if winner == "consensus" else 1)
-    assert report.diagnosis["comparison"] == {
-        "consensus_only": [site_id] if winner == "consensus" else [],
-        "single_only": [site_id] if winner == "single" else [],
-    }
+    assert report.diagnosis["modes"]["pair"]["mean_calls"] == 4
+    assert report.diagnosis["modes"]["single"]["mean_calls"] == 2
+    assert set(report.diagnosis["comparison"]["per_mutant"][site_id]) == {"single", "pair"}
     assert site_id in (report.report_dir / "report.md").read_text(encoding="utf-8")
 
 
@@ -1125,7 +1229,7 @@ def test_diagnosis_benchmark_spending_guard(
             diagnose_mode="compare",
             llm_config=cfg,
         )
-    assert "Maximum model calls: 24" in capsys.readouterr().out
+    assert "Maximum model calls: 36" in capsys.readouterr().out
     assert not fake_server.requests
     assert not (tmp_path / "state").exists()
     monkeypatch.setattr(bench, "load_llm_config", lambda: cfg)
@@ -1147,7 +1251,7 @@ def test_diagnosis_benchmark_spending_guard(
         )
         == 0
     )
-    assert "Maximum model calls: 24" in capsys.readouterr().out
+    assert "Maximum model calls: 36" in capsys.readouterr().out
     assert not fake_server.requests
 
 

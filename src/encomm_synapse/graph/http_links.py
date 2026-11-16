@@ -9,12 +9,13 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from encomm_synapse.graph.js_http import extract_js, resolve_js
 from encomm_synapse.model import Edge, Node
 from encomm_synapse.store import RefRecord, Store
 
 _LITERAL = r"""(?P<quote>["'`])(?P<url>.*?)(?P=quote)"""
 _METHODS = "get|post|put|patch|delete|head|options"
-EXTRACTOR_VERSION = "3"
+EXTRACTOR_VERSION = "4"
 
 
 def normalise(value: str) -> str:
@@ -279,6 +280,7 @@ def extract(
                 _owner(nodes, line),
                 line,
             )
+    found.extend(extract_js(path, data, nodes, refs))
     return found
 
 
@@ -362,6 +364,16 @@ def rebuild(root: Path, store: Store, changed: set[str]) -> None:
                     }
                 )
     calls = [fact for fact in facts if fact["kind"] == "call"]
+    for fact in resolve_js(facts):
+        if not any(
+            other["path"] == fact["path"]
+            and other["line"] == fact["line"]
+            and other["node_id"] == fact["node_id"]
+            and normalise(other["url"]) == normalise(fact["url"])
+            and other.get("method") == fact.get("method")
+            for other in calls
+        ):
+            calls.append(fact)
     matched_routes: set[int] = set()
     matched_calls: set[int] = set()
     pairs: dict[tuple[str, str], float] = {}

@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import json
 import re
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
 
 
 class Diagnostic(dict[str, Any]):
     """A checker finding before it is attached to a graph node."""
+
+
+RUFF_ERROR_CODES = ("E9*", "F821", "F822", "F823", "F63*", "F7*", "F82*", "PLE*")
 
 
 def _row(path: Any, line: Any, col: Any, severity: Any, code: Any, message: Any) -> Diagnostic:
@@ -34,7 +38,12 @@ def _actionable(severity: Any) -> bool:
     return str(severity).lower() not in {"information", "info", "note", "help", "hint", "0"}
 
 
-def parse(checker: str, text: str, pattern: str | None = None) -> list[Diagnostic]:
+def parse(
+    checker: str,
+    text: str,
+    pattern: str | None = None,
+    ruff_error_codes: list[str] | None = None,
+) -> list[Diagnostic]:
     """Parse one checker's complete stdout and stderr, accepting malformed lines safely."""
     found: list[Diagnostic] = []
     data = _json(text)
@@ -47,7 +56,14 @@ def parse(checker: str, text: str, pattern: str | None = None) -> list[Diagnosti
                         item.get("filename"),
                         pos.get("row"),
                         pos.get("column"),
-                        "error",
+                        "error"
+                        if any(
+                            fnmatchcase(str(item.get("code") or ""), code)
+                            for code in (
+                                RUFF_ERROR_CODES if ruff_error_codes is None else ruff_error_codes
+                            )
+                        )
+                        else "warning",
                         item.get("code"),
                         item.get("message"),
                     )

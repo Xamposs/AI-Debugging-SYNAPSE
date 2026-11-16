@@ -161,6 +161,13 @@ Python 3.12 with `uv`, `src/` layout, pydantic v2, FastAPI, SQLite (stdlib `sqli
   `gradlew`) is the user's code and runs exactly as it would when the user runs the tests by
   hand; SYNAPSE does not sandbox it. LLM patches run only in copies.
 
+- **App, not a native rewrite (2026-11-16).** SYNAPSE opens as an app window (Edge/Chrome
+  `--app`) on the existing web UI, started by a Desktop shortcut, with the server in the
+  background. No GUI framework is added.
+- **Learning is gated by measurement.** Fixed problems become labelled records automatically. A
+  learned behaviour (ranking weights, suggestions) is used only when it beats the fixed default on
+  the project's own records, and never overrides test evidence.
+
 ## Delivered slices
 
 | Slice | Delivered |
@@ -180,6 +187,7 @@ Python 3.12 with `uv`, `src/` layout, pydantic v2, FastAPI, SQLite (stdlib `sqli
 | P3/P3B | Exact-text edits, tolerant patch application with hunk search, canonical patches, persistent work copies, `bench --diagnose`, provider presets, local model discovery, `doctor` |
 | P4 | Change snapshots and diffs, failure triage, culprit changes, problems, timeline, `synapse check` agent gate |
 | P5 | Static checkers, cross-language HTTP edges, runtime errors from logs and `synapse run` |
+| P6 | Linux watcher fix, problem grouping, Ruff severity, HTTP wrappers; diagnosis modes single / pair / pair + arbiter / panel; reproduction tests; untested changes |
 
 ## Consequences
 

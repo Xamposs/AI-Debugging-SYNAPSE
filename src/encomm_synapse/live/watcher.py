@@ -29,7 +29,13 @@ class _Handler(FileSystemEventHandler):
         self.wake = wake
 
     def on_any_event(self, event: FileSystemEvent) -> None:
-        if event.is_directory:
+        if event.is_directory or event.event_type not in {
+            "created",
+            "modified",
+            "deleted",
+            "moved",
+            "closed",
+        }:
             return
         try:
             relative = Path(os.fsdecode(event.src_path)).relative_to(self.root)
@@ -114,6 +120,11 @@ class LiveIndexer:
 
                 indexer.on_indexed = append
                 _summary, changes = indexer.index_with_changes()
+                from encomm_synapse.analysis import untested_changes
+
+                untested = untested_changes(self.state_dir)
+                with Store(db_path(self.state_dir)) as store:
+                    store.append_event("untested.updated", {"nodes": untested})
                 if self.on_pass is not None:
                     self.on_pass()
                 if not changes or indexer.was_cold:

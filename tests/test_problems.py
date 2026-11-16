@@ -82,6 +82,41 @@ def test_three_regressions_share_root_and_severity(tmp_path: Path) -> None:
     assert "regression" in context
 
 
+def test_test_only_frames_group_by_shared_culprit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from encomm_synapse import problems as problem_module
+
+    root, state = tmp_path / "repo", tmp_path / "state"
+    shutil.copytree(FIXTURES / "py_failing", root)
+    Indexer(root, state).index()
+    change = {
+        "id": "calc/core.py::add_all",
+        "seq": 8,
+        "on_path": False,
+        "covered": True,
+        "distance": 2,
+    }
+    failures = [
+        {
+            "test_id": f"tests/test_calc.py::{name}",
+            "triage": "regression",
+            "frames": [{"path": "tests/test_calc.py", "line": line}],
+            "culprit_changes": [change],
+        }
+        for name, line in (("test_total", 5), ("test_average", 9))
+    ]
+    monkeypatch.setattr(problem_module, "triage_failures", lambda *_args: failures)
+    grouped = problems(state, root)
+    assert len(grouped) == 1
+    assert {item["test_id"] for item in grouped[0]["tests"]} == {
+        "tests/test_calc.py::test_total",
+        "tests/test_calc.py::test_average",
+    }
+    assert grouped[0]["root_node"] == "calc/core.py::add_all"
+    assert grouped[0]["culprit_change"]["seq"] == 8
+
+
 def test_run_publishes_current_problems(tmp_path: Path) -> None:
     root, state = tmp_path / "repo", tmp_path / "state"
     shutil.copytree(FIXTURES / "py_failing", root)
@@ -110,6 +145,37 @@ def test_diagnose_api_accepts_a_problem_id(tmp_path: Path, monkeypatch: pytest.M
         response = client.post("/api/diagnose", json={"problem_id": "selected"})
     assert response.status_code == 202
     assert calls == ["selected"]
+
+
+def test_diagnose_api_reports_and_passes_modes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, state, config = tmp_path / "repo", tmp_path / "state", tmp_path / "config"
+    root.mkdir()
+    save_llm_config(
+        LlmConfig(
+            providers={"a": Provider(kind="openai", base_url="http://127.0.0.1:1", model="fake")},
+            roles=Roles(a="a"),
+        ),
+        config,
+    )
+    app = create_app(root, state, config_dir=config)
+    with TestClient(app) as client:
+        assert client.post("/api/diagnose", json={"mode": "panel"}).status_code == 400
+    seen: list[str | None] = []
+
+    def start(*, problem_id: str | None = None, mode: str | None = None) -> str:
+        seen.append(mode)
+        return "0123456789abcdef"
+
+    monkeypatch.setattr(app.state.diagnosis_service, "start", start)
+    with TestClient(app) as client:
+        modes = client.get("/api/diagnoses/modes").json()
+        assert modes["default"] == "single"
+        assert modes["modes"]["single"]["max_calls"] == 6
+        assert "role b" in modes["modes"]["pair"]["reason"]
+        assert client.post("/api/diagnose", json={"mode": "single"}).status_code == 202
+    assert seen == ["single"]
 
 
 def test_auto_diagnosis_queues_only_eligible_problems_once(

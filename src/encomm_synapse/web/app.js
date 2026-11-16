@@ -75,6 +75,7 @@ const state = {
   problems: [],
   diagnostics: [],
   runtimeErrors: [],
+  untested: [],
   runs: [],
   diagnosisNode: null,
   nodePaths: new Map(),
@@ -463,6 +464,7 @@ function drawPulse(geom, now) {
 
 function drawNodes(view, geo, now, touched) {
   const focus = focusSet();
+  const untestedMembers = new Set(state.untested.map((item) => memberForId(item.id)));
   for (const node of view.nodes) {
     const geom = geo.geoms.get(node.id);
     if (!geom || offscreen(geom, geo)) continue;
@@ -494,6 +496,15 @@ function drawNodes(view, geo, now, touched) {
     ctx.beginPath();
     ctx.arc(geom.x, geom.y, geom.r + 3, 0, Math.PI * 2);
     ctx.stroke();
+    if (untestedMembers.has(node.id)) {
+      ctx.strokeStyle = "#9ca3af";
+      ctx.lineWidth = 1.8 / state.zoom;
+      ctx.setLineDash([4 / state.zoom, 3 / state.zoom]);
+      ctx.beginPath();
+      ctx.arc(geom.x, geom.y, geom.r + 16, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
     const diagnostics = state.diagnostics.filter((item) => memberForId(item.node_id) === node.id);
     if (diagnostics.some((item) => item.severity === "error")) {
       ctx.strokeStyle = "#fb923c";
@@ -1173,6 +1184,31 @@ async function openSuspect(nodeId) {
   await navigate("symbols", filePath, true);
 }
 
+function renderUntested() {
+  const list = document.getElementById("untested-list");
+  list.replaceChildren();
+  if (!state.untested.length) list.append(element("div", "meta", "No untested changes"));
+  for (const item of state.untested) {
+    const button = element("button", "problem-link", item.id);
+    button.type = "button";
+    button.addEventListener("click", () => openSuspect(item.id));
+    list.append(button);
+  }
+  state.dirty = true;
+}
+
+async function loadUntested() {
+  try {
+    const response = await fetch("api/untested");
+    if (!response.ok) return;
+    const nodes = await response.json();
+    state.untested = Array.isArray(nodes) ? nodes : [];
+    renderUntested();
+  } catch (error) {
+    console.error("untested changes request failed", error);
+  }
+}
+
 function renderFailures() {
   failuresBody.replaceChildren();
   if (state.problems.length === 0) {
@@ -1510,6 +1546,11 @@ function memberForChange(change) {
 }
 
 function handleEvent(event) {
+  if (event.type === "untested.updated") {
+    state.untested = Array.isArray(event.payload && event.payload.nodes) ? event.payload.nodes : [];
+    renderUntested();
+    return;
+  }
   if (event.type === "runtime.error" || event.type === "runtime.error.repeat") {
     loadRuntime();
     loadProblems();
@@ -1553,6 +1594,7 @@ function handleEvent(event) {
     state.tests.lastRun = event.payload || null;
     renderTests();
     loadFailures();
+    loadUntested();
     return;
   }
   if (event.type === "suspicion.updated") {
@@ -1867,6 +1909,7 @@ async function init() {
   await loadFeed();
   await loadTests();
   await loadDiagnostics();
+  await loadUntested();
   await loadRuntime();
   await loadRuns();
   window.setInterval(() => {

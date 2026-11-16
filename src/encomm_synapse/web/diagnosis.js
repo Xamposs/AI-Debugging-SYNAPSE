@@ -18,11 +18,17 @@ async function showDiagnosis(result) {
     agreed_verified: "Both models found the same cause and the patch makes the failing tests pass",
     verified: `A patch makes the failing tests pass (model ${result.winner})`,
     agreed_unverified: "Both models blame the same code, but no patch was proven",
+    majority_unverified: "Two of three models blame the same code; no patch was proven",
     arbitrated: `The models disagreed; the arbiter chose ${result.winner}`,
     disagreed: "The models disagreed and there is no arbiter",
     unverified: "No patch could be proven",
   };
-  diagnosisStatus.textContent = messages[result.status] || result.status;
+  const reproVerified = Boolean(result.repro_test) && (result.answers || []).some(
+    (answer) => answer.role === result.winner && answer.verdict === "fixed_with_repro",
+  );
+  diagnosisStatus.textContent = reproVerified
+    ? "The reproduction fails before the patch and passes afterward"
+    : (messages[result.status] || result.status);
   if (result.root_cause_node) {
     const focus = diagnosisText("button", result.root_cause_node);
     focus.className = "btn";
@@ -56,6 +62,15 @@ async function showDiagnosis(result) {
     table.append(row, detail);
   }
   diagnosisResult.append(table);
+  if (result.repro_test) {
+    const repro = result.repro_test;
+    diagnosisResult.append(diagnosisText("h3", `Reproduction test: ${repro.path}`));
+    diagnosisResult.append(diagnosisText("pre", repro.content));
+    const copyRepro = diagnosisText("button", "Copy test");
+    copyRepro.className = "btn";
+    copyRepro.addEventListener("click", () => navigator.clipboard.writeText(repro.content));
+    diagnosisResult.append(copyRepro);
+  }
   if (result.patch_path) {
     const response = await fetch(`api/diagnoses/${encodeURIComponent(result.id)}/patch`);
     if (response.ok) {
@@ -72,10 +87,14 @@ async function showDiagnosis(result) {
       agent.className = "btn";
       agent.addEventListener("click", () => {
         const tests = (result.failure_ids || []).join(", ");
-        const text = `Failing tests: ${tests}\nRoot cause: ${result.root_cause_node} (${result.root_cause_location || "location unknown"})\n${result.explanation || ""}\n\n${patch}\nSYNAPSE verified this patch in a copy: ${tests} pass. Apply it, then run ${tests}.`;
+        const repro = result.repro_test ? `\n\nAdd this test as well: ${result.repro_test.path}\n${result.repro_test.content}` : "";
+        const proof = reproVerified
+          ? "SYNAPSE verified in a copy that the reproduction fails before and passes after the patch. Apply the patch."
+          : `SYNAPSE verified this patch in a copy: ${tests} pass. Apply it, then run ${tests}.`;
+        const text = `Failing tests: ${tests || "none recorded"}\nRoot cause: ${result.root_cause_node} (${result.root_cause_location || "location unknown"})\n${result.explanation || ""}\n\n${patch}\n${proof}${repro}`;
         navigator.clipboard.writeText(text);
       });
-      if ((result.answers || []).some((answer) => answer.role === result.winner && answer.verdict === "fixed")) diagnosisResult.append(agent);
+      if ((result.answers || []).some((answer) => answer.role === result.winner && ["fixed", "fixed_with_repro"].includes(answer.verdict))) diagnosisResult.append(agent);
       diagnosisResult.append(pre, copy, download);
     }
   }
@@ -105,6 +124,17 @@ window.onDiagnosisEvent = (event) => {
 
 document.getElementById("diagnose-open").addEventListener("click", async () => {
   diagnosisDialog.showModal();
+  fetch("api/diagnoses/modes").then((response) => response.json()).then((data) => {
+    const select = document.getElementById("diagnosis-mode");
+    select.replaceChildren();
+    for (const [name, info] of Object.entries(data.modes)) {
+      const option = new Option(`${name} · up to ${info.max_calls} model calls${info.reason ? ` · ${info.reason}` : ""}`, name);
+      option.disabled = !info.available;
+      option.title = info.reason || "";
+      select.add(option);
+    }
+    if (data.default) select.value = data.default;
+  }).catch(() => {});
   fetch("api/diagnoses/rules").then((response) => response.json()).then((data) => {
     document.getElementById("diagnosis-rules").textContent = data.rules;
   }).catch(() => {});
@@ -124,7 +154,8 @@ document.getElementById("diagnosis-start").addEventListener("click", async () =>
   window.selectedDiagnosisProblem = null;
   const response = await fetch("api/diagnose", {
     method: "POST",
-    ...(problemId ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify({ problem_id: problemId }) } : {}),
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ mode: document.getElementById("diagnosis-mode").value, ...(problemId ? { problem_id: problemId } : {}) }),
   });
   const body = await response.json();
   if (!response.ok) {

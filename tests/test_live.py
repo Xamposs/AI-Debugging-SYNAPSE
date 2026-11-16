@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import shutil
+import threading
 import time
 from pathlib import Path
 
 import pytest
+from watchdog.events import FileClosedEvent, FileClosedNoWriteEvent, FileOpenedEvent
 
 from encomm_synapse.graph.indexer import Indexer
 from encomm_synapse.live import LiveIndexer
+from encomm_synapse.live.watcher import _Handler
 from encomm_synapse.model import Event, IndexSummary, NodeChange
 from encomm_synapse.paths import db_path
 from encomm_synapse.store import Store
@@ -63,14 +66,15 @@ def test_run_once_appends_graph_indexed_then_node_changed(tmp_path: Path) -> Non
         "graph.indexed",
         "graph.indexed",
         "node.changed",
+        "untested.updated",
     ]
-    entries = events[-1].payload["changes"]
+    entries = events[-2].payload["changes"]
     assert all(entry["before_sha"] and entry["after_sha"] for entry in entries)
     assert {
         "changes": [
             {key: entry[key] for key in ("id", "change", "kind", "path")} for entry in entries
         ],
-        "changed_files": events[-1].payload["changed_files"],
+        "changed_files": events[-2].payload["changed_files"],
     } == {
         "changes": [
             {
@@ -154,4 +158,38 @@ def test_cold_start_reports_changes_without_appending_node_changed(tmp_path: Pat
     changes = LiveIndexer(root, state).run_once()
 
     assert changes
-    assert [event.type for event in _events(state)] == ["graph.indexed"]
+    assert [event.type for event in _events(state)] == ["graph.indexed", "untested.updated"]
+
+
+def test_read_events_do_not_wake_watcher(tmp_path: Path) -> None:
+    wake = threading.Event()
+    handler = _Handler(tmp_path, wake)
+    for event in (
+        FileOpenedEvent(str(tmp_path / "a.py")),
+        FileClosedNoWriteEvent(str(tmp_path / "a.py")),
+    ):
+        handler.on_any_event(event)
+        assert not wake.is_set()
+    handler.on_any_event(FileClosedEvent(str(tmp_path / "a.py")))
+    assert wake.is_set()
+
+
+def test_watcher_settles_after_one_edit(tmp_path: Path) -> None:
+    root = _copy(tmp_path)
+    state = tmp_path / "state"
+    Indexer(root, state).index()
+    live = LiveIndexer(root, state, debounce_s=0.2)
+    passes: list[float] = []
+    live.on_pass = lambda: passes.append(time.monotonic())
+    live.start()
+    try:
+        _replace(root / "pkg" / "store.py", PUT_OLD, PUT_NEW)
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert 1 <= len(passes) <= 2
+        settled = len(passes)
+        time.sleep(2)
+        assert len(passes) == settled
+    finally:
+        live.stop()

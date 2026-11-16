@@ -115,7 +115,9 @@ def _build_parser() -> argparse.ArgumentParser:
     bench_parser.add_argument("--state-dir", default=None, help="override the state directory")
     bench_parser.add_argument("--diagnose", action="store_true", help="diagnose detected mutants")
     bench_parser.add_argument(
-        "--diagnose-mode", choices=("consensus", "single", "compare"), default="consensus"
+        "--diagnose-mode",
+        choices=("single", "pair", "pair_arbiter", "panel", "compare", "consensus"),
+        default="consensus",
     )
     bench_parser.add_argument("--yes", action="store_true", help="allow more than 20 model calls")
 
@@ -132,6 +134,7 @@ def _build_parser() -> argparse.ArgumentParser:
     diagnose_parser.add_argument("--state-dir", default=None)
     diagnose_parser.add_argument("--json", action="store_true", dest="as_json")
     diagnose_parser.add_argument("--keep-work", action="store_true")
+    diagnose_parser.add_argument("--mode", choices=("single", "pair", "pair_arbiter", "panel"))
 
     llm_parser = commands.add_parser("llm", help="inspect or test configured model providers")
     llm_commands = llm_parser.add_subparsers(dest="llm_command", required=True)
@@ -305,6 +308,8 @@ def main(argv: list[str] | None = None) -> int:
             print(result["verdict"])
             if result.get("reason"):
                 print(result["reason"])
+            for warning in result.get("warnings", []):
+                print(f"warning: {warning['message']}: {warning['node_id']}")
             for runtime in result.get("runtime_errors", []):
                 print(f"runtime: {runtime['exception_type']}: {runtime['message']}")
             for problem in result.get("problems", []):
@@ -413,7 +418,7 @@ def main(argv: list[str] | None = None) -> int:
                 TestRunner(root, state, excluded_env_values=secrets(config)).run(
                     trigger="diagnosis-baseline"
                 )
-            result = diagnose(root, state, config, keep_work=args.keep_work)
+            result = diagnose(root, state, config, keep_work=args.keep_work, mode=args.mode)
         except (OSError, RuntimeError, ValueError) as exc:
             print("error: " + redact(str(exc), secrets(config)), file=sys.stderr)
             return 1

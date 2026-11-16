@@ -21,7 +21,7 @@ from encomm_synapse.server.app import create_app
 
 FAKE = Path(__file__).parent / "data" / "fake_checker.py"
 SAMPLES = {
-    "ruff": '[{"filename":"src.py","location":{"row":2,"column":3},"code":"E1","message":"bad"}]',
+    "ruff": '[{"filename":"src.py","location":{"row":2,"column":3},"code":"E901","message":"bad"}]',
     "mypy": "src.py:2:3: error: bad  [E1]",
     "pyright": (
         '{"generalDiagnostics":[{"file":"src.py","range":{"start":{"line":1,'
@@ -116,6 +116,32 @@ def test_parser_samples(name: str) -> None:
     assert item["col"] == 3
     assert item["message"] == "bad"
     assert item["severity"] == "error"
+
+
+def test_ruff_severity_defaults_and_configuration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    codes = ["E901", "F821", "F822", "F823", "F631", "F701", "F829", "PLE1101", "E501", "F401"]
+    payload = json.dumps(
+        [
+            {"filename": "src.py", "location": {"row": 1}, "code": code, "message": code}
+            for code in codes
+        ]
+    )
+    assert [row["severity"] for row in parse("ruff", payload)] == ["error"] * 8 + ["warning"] * 2
+    root, state = tmp_path / "repo", tmp_path / "state"
+    root.mkdir()
+    state.mkdir()
+    (root / "ruff.toml").write_text("", encoding="utf-8")
+    (root / "src.py").write_text("x = 1\n", encoding="utf-8")
+    (state / "checks.json").write_text(json.dumps({"ruff_error_codes": ["F401"]}), encoding="utf-8")
+    Indexer(root, state).index()
+    monkeypatch.setattr(adapters, "resolve_tool", lambda tool: [sys.executable, str(FAKE), tool])
+    monkeypatch.setenv("P5_TOOL_LOG", str(tmp_path / "calls"))
+    monkeypatch.setenv("P5_TOOL_OUTPUT", payload)
+    result = runner.run(root, state)["checkers"]["ruff"]
+    assert result["errors"] == 1
+    assert result["warnings"] == 9
 
 
 def test_diagnostic_identity_moves_and_static_problem(

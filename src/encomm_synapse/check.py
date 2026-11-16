@@ -354,6 +354,7 @@ def check(
     root: Path, state: Path, since_seq: int | None = None, timeout: float = DEFAULT_TIMEOUT
 ) -> dict[str, Any]:
     """Run the bounded check and include runtime errors first observed since its cursor."""
+    from encomm_synapse.analysis import untested_changes
     from encomm_synapse.live.runtime import errors
 
     try:
@@ -364,6 +365,10 @@ def check(
             cursor = store.last_check_seq() if since_seq is None else since_seq
         result = _check(root, state, since_seq, timeout)
         result["runtime_errors"] = errors(resolved_state, cursor)
+        result["warnings"] = [
+            {"kind": "untested", "node_id": node["id"], "message": "Changed but untested"}
+            for node in untested_changes(resolved_state)
+        ]
         return result
     except (OSError, sqlite3.Error, ValueError):
         return _check(root, state, since_seq, timeout)

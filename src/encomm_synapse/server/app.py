@@ -205,6 +205,12 @@ def create_app(
 
         return problems(state_dir, root)
 
+    @app.get("/api/untested")
+    def untested() -> list[dict[str, str]]:
+        from encomm_synapse.analysis import untested_changes
+
+        return untested_changes(state_dir)
+
     @app.get("/api/diagnostics")
     def diagnostic_list(path: str | None = None) -> list[dict[str, Any]]:
         from encomm_synapse.checks.runner import current

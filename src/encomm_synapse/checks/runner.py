@@ -290,6 +290,13 @@ def run(
     if state.is_relative_to(root):
         raise ValueError("checker state directory must be outside the target")
     checkers = detect(root, state)
+    configured_codes = _config(state).get("ruff_error_codes")
+    ruff_error_codes = (
+        configured_codes
+        if isinstance(configured_codes, list)
+        and all(isinstance(code, str) for code in configured_codes)
+        else None
+    )
     if not checkers:
         return {"checkers": {}}
     state.mkdir(parents=True, exist_ok=True)
@@ -386,9 +393,14 @@ def run(
                     remaining = max(0.01, remaining - (time.monotonic() - started))
                     stdout, stderr, code = _execute([*command[:3], *args], cwd, env, remaining)
                     text = (stdout + b"\n" + stderr).decode("utf-8", "replace")
-                parsed = parse(checker.name, text, checker.regex)
+                parsed = parse(checker.name, text, checker.regex, ruff_error_codes)
                 if not parsed and stdout:
-                    parsed = parse(checker.name, stdout.decode("utf-8", "replace"), checker.regex)
+                    parsed = parse(
+                        checker.name,
+                        stdout.decode("utf-8", "replace"),
+                        checker.regex,
+                        ruff_error_codes,
+                    )
                 rows: list[dict[str, Any]] = []
                 for item in parsed:
                     rel = relative_path(item["path"], root, shadow)

@@ -341,7 +341,7 @@ def create_mcp_server(root: Path, state_dir: Path, *, enable_gate: bool = False)
         """
         return _run_tests(target, state_dir, selection)
 
-    def synapse_diagnose() -> dict[str, Any]:
+    def synapse_diagnose(mode: str | None = None) -> dict[str, Any]:
         """Run diagnosis and return its result and winning patch, if any."""
         from encomm_synapse.diagnosis.consensus import diagnose
         from encomm_synapse.llm.config import load_config, redact, secrets
@@ -351,7 +351,7 @@ def create_mcp_server(root: Path, state_dir: Path, *, enable_gate: bool = False)
         except (OSError, ValueError):
             return {"error": "invalid LLM configuration"}
         try:
-            result = diagnose(target, state_dir, config)
+            result = diagnose(target, state_dir, config, mode=mode)
             patch = (
                 Path(result["patch_path"]).read_bytes().decode("utf-8")
                 if result["patch_path"]
@@ -380,6 +380,13 @@ def create_mcp_server(root: Path, state_dir: Path, *, enable_gate: bool = False)
         server.tool()(synapse_diagnosis)
 
     if enable_gate:
+
+        @server.tool()
+        def synapse_untested() -> dict[str, Any]:
+            """List changed functions and methods that no known test reaches."""
+            from encomm_synapse.analysis import untested_changes
+
+            return {"nodes": untested_changes(state_dir)}
 
         @server.tool()
         def synapse_runtime_errors() -> dict[str, Any]:

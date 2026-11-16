@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import sqlite3
@@ -18,8 +19,8 @@ from encomm_synapse.diagnosis.patching import (
     canonical_diff,
     normalize_patch,
 )
-from encomm_synapse.diagnosis.work import backup_state, mark_dirty, restore, sync
-from encomm_synapse.graph.indexer import Indexer
+from encomm_synapse.diagnosis.work import _safe_path, backup_state, mark_dirty, restore, sync
+from encomm_synapse.graph.indexer import SKIP_DIRS, Indexer
 from encomm_synapse.paths import db_path
 from encomm_synapse.runner import adapters
 from encomm_synapse.runner.adapters import TestConfig, save_config
@@ -121,6 +122,99 @@ def _source_snapshot(root: Path, paths: list[str]) -> dict[str, bytes | None]:
     return result
 
 
+def _repro_path(root: Path, path: str, nodes: list[Any]) -> str:
+    """Validate a new test path without creating anything in the observed tree."""
+    if "\\" in path or ":" in path:
+        raise ValueError("reproduction path must be a relative POSIX path")
+    pure = PurePosixPath(path)
+    if pure.is_absolute() or ".." in pure.parts or not pure.parts or ".git" in pure.parts:
+        raise ValueError("unsafe reproduction path")
+    name = pure.name.lower()
+    valid_name = (
+        name.startswith("test_")
+        and name.endswith((".py", ".rb"))
+        or name.endswith(("_test.py", "_test.go", "_test.rb", "_spec.rb", "test.java", "tests.cs"))
+        or ".test." in name
+        or ".spec." in name
+    )
+    if not valid_name:
+        raise ValueError("reproduction file must have a test filename")
+    destination = _safe_path(root, path)
+    if destination.exists() or destination.is_symlink():
+        raise ValueError("reproduction file already exists")
+    test_dirs = {PurePosixPath(node.path).parent for node in nodes if _test_path(node.path)}
+    for directory, names, _files in os.walk(root, followlinks=False):
+        folder = Path(directory)
+        names[:] = [
+            name for name in names if name not in SKIP_DIRS and not (folder / name).is_symlink()
+        ]
+        for name in names:
+            if name.lower() in {"test", "tests", "__tests__", "spec", "specs"}:
+                test_dirs.add(PurePosixPath((folder / name).relative_to(root).as_posix()))
+    parent = pure.parent
+    if test_dirs:
+        if not destination.parent.is_dir() or not any(
+            parent == item or item in parent.parents for item in test_dirs
+        ):
+            raise ValueError("reproduction file must be inside an existing test directory")
+    elif parent != PurePosixPath("tests"):
+        raise ValueError("reproduction file must be inside tests/")
+    return pure.as_posix()
+
+
+def _prepare_js_dependencies(
+    root: Path, work: Path, secrets: tuple[str, ...], deadline: float
+) -> None:
+    """Copy local JavaScript dependencies into the work tree without links back to the target."""
+    source, destination = root / "node_modules", work / "node_modules"
+    if (
+        destination.is_symlink()
+        or destination.is_junction()
+        or not destination.resolve().is_relative_to(work)
+    ):
+        raise ValueError("unsafe dependency copy")
+    if destination.exists():
+        shutil.rmtree(destination)
+    if not source.exists():
+        return
+    if source.is_symlink() or source.is_junction() or not source.is_dir():
+        raise ValueError("unsupported dependency directory")
+    for folder, names, files in os.walk(source, followlinks=False):
+        for name in [*names, *files]:
+            entry = Path(folder) / name
+            if entry.is_junction():
+                raise ValueError("dependency junction cannot be copied safely")
+            if entry.is_symlink():
+                link = Path(os.readlink(entry))
+                if link.is_absolute() or not entry.resolve().is_relative_to(root):
+                    raise ValueError("dependency link leaves the work copy")
+        if time.monotonic() >= deadline:
+            raise TimeoutError("verification time budget exceeded")
+
+    needles = [value.encode("utf-8") for value in secrets if value]
+
+    def copy_file(src: str, dst: str) -> str:
+        if time.monotonic() >= deadline:
+            raise TimeoutError("verification time budget exceeded")
+        if needles:
+            data = Path(src).read_bytes()
+            if any(needle in data for needle in needles):
+                raise ValueError("target contains configured credentials")
+        return str(shutil.copy2(src, dst))
+
+    try:
+        shutil.copytree(source, destination, symlinks=True, copy_function=copy_file)
+    except shutil.Error as exc:
+        raise ValueError("could not copy JavaScript dependencies safely") from exc
+    for folder, names, files in os.walk(destination, followlinks=False):
+        for name in [*names, *files]:
+            entry = Path(folder) / name
+            if entry.is_junction() or (
+                entry.is_symlink() and not entry.resolve().is_relative_to(work)
+            ):
+                raise ValueError("dependency link leaves the work copy")
+
+
 def _verify_patch(
     root: Path,
     state: Path,
@@ -135,6 +229,7 @@ def _verify_patch(
     edits: list[dict[str, str]] | None = None,
     failure_ids: set[str] | None = None,
     runtime_root: str | None = None,
+    repro_test: dict[str, str] | None = None,
     timings: dict[str, int],
 ) -> dict[str, Any]:
     """Return a verdict backed by selected tests, never applying a patch to the target."""
@@ -166,6 +261,23 @@ def _verify_patch(
     known_test_paths = {node.path for node in nodes if is_test_node(node)}
     if any(_test_path(path) or path in known_test_paths for path in paths):
         return {"verdict": "rejected_test_edit", "output": "patch touches a test file"}
+    repro_name: str | None = None
+    repro_content = ""
+    if repro_test is not None:
+        if not isinstance(repro_test.get("path"), str) or not isinstance(
+            repro_test.get("content"), str
+        ):
+            return {"verdict": "rejected_repro_test", "output": "invalid reproduction test"}
+        try:
+            repro_name = _repro_path(root, repro_test["path"], nodes)
+        except (KeyError, ValueError) as exc:
+            return {"verdict": "rejected_repro_test", "output": str(exc)}
+        if any(secret in repro_test.get("content", "") for secret in secret_values if secret):
+            return {
+                "verdict": "unverified",
+                "output": "reproduction contains configured credentials",
+            }
+        repro_content = repro_test["content"]
     git = adapters.resolve_tool("git")
     if not git:
         return {"verdict": "unverified", "output": "git not found"}
@@ -222,7 +334,81 @@ def _verify_patch(
             target = (work / path).resolve()
             if not target.is_relative_to(work):
                 return {"verdict": "does_not_apply", "output": "diff path escapes work copy"}
-        mark_dirty(work_meta, paths)
+        mark_dirty(work_meta, [*paths, *([repro_name] if repro_name else [])])
+        repro_adapter: str | None = None
+        extra = [work, *([work / "src"] if (work / "src").is_dir() else [])]
+        if repro_name:
+            destination = _safe_path(work, repro_name)
+            if destination.exists() or destination.is_symlink():
+                return {
+                    "verdict": "rejected_repro_test",
+                    "output": "reproduction file already exists",
+                }
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_text(repro_content, encoding="utf-8", newline="\n")
+            suffix = PurePosixPath(repro_name).suffix.lower()
+            choices = (
+                {"pytest"}
+                if suffix == ".py"
+                else {"vitest", "jest"}
+                if suffix in {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"}
+                else set()
+            )
+            available = [
+                adapter.name
+                for adapter in adapters.detect_adapters(work, TestConfig())
+                if adapter.available and adapter.name in choices
+            ]
+            if not available:
+                return {
+                    "verdict": "repro_unsupported",
+                    "output": "no single-file runner for reproduction",
+                }
+            repro_adapter = available[0]
+            if repro_adapter in {"vitest", "jest"}:
+                try:
+                    _prepare_js_dependencies(root, work, secret_values, deadline)
+                except TimeoutError:
+                    return {"verdict": "unverified", "output": "verification time budget exceeded"}
+                except (OSError, ValueError) as exc:
+                    if str(exc) == "target contains configured credentials":
+                        raise
+                    return {"verdict": "repro_unsupported", "output": str(exc)}
+            Indexer(work, work_state).index_files([repro_name])
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return {"verdict": "unverified", "output": "verification time budget exceeded"}
+            save_config(work_state, TestConfig(timeout_s=remaining, rerun_failed=0))
+            repro_started = time.perf_counter()
+            repro_before = TestRunner(
+                work,
+                work_state,
+                extra_pythonpath=extra,
+                adapter_names=[repro_adapter],
+                excluded_env_values=secret_values,
+            ).run(trigger="diagnosis-repro-before", selection=[repro_name])
+            timings["tests_ms"] += int((time.perf_counter() - repro_started) * 1000)
+            if destination.read_text(encoding="utf-8") != repro_content.replace("\r\n", "\n"):
+                return {
+                    "verdict": "unverified",
+                    "output": "reproduction changed during the test run",
+                }
+            if (
+                repro_before.error
+                or repro_before.totals.get("errors", 0)
+                or not repro_before.totals.get("tests", 0)
+            ):
+                return {
+                    "verdict": "unverified",
+                    "output": repro_before.error or "reproduction did not run cleanly",
+                }
+            if not repro_before.totals.get("failed", 0):
+                return {
+                    "verdict": "repro_not_failing",
+                    "output": "reproduction passed before the patch",
+                }
+            if _source_snapshot(work, paths) != original_sources:
+                return {"verdict": "unverified", "output": "source changed during reproduction"}
         try:
             if edits is not None:
                 apply_edits(work, edits)
@@ -238,6 +424,7 @@ def _verify_patch(
                             after_bytes = target.read_bytes().replace(b"\r\n", b"\n")
                             target.write_bytes(after_bytes.replace(b"\n", b"\r\n"))
             canonical = canonical_diff(root, work, paths)
+            patched_sources = _source_snapshot(work, paths)
             if _source_snapshot(root, paths) != original_sources:
                 return {"verdict": "unverified", "output": "target changed during verification"}
         except (ValueError, UnicodeError) as exc:
@@ -251,7 +438,10 @@ def _verify_patch(
             failing = all_failing & set(selected)
         else:
             selected = sorted(failing | set(select_tests(state, changed).test_ids))
-        if not selected or (not failing and runtime_root is None):
+        if repro_name:
+            failing = all_failing
+            selected = sorted(set(selected) | failing)
+        if (not selected or (not failing and runtime_root is None)) and not repro_name:
             return {
                 "verdict": "unverified",
                 "output": "no previously failing tests are known",
@@ -270,17 +460,91 @@ def _verify_patch(
                 **artifact,
             }
         save_config(work_state, TestConfig(timeout_s=remaining))
-        extra = [work, *([work / "src"] if (work / "src").is_dir() else [])]
+        repro_passed = False
+        if repro_name and repro_adapter:
+            save_config(work_state, TestConfig(timeout_s=remaining, rerun_failed=0))
+            repro_started = time.perf_counter()
+            repro_after = TestRunner(
+                work,
+                work_state,
+                extra_pythonpath=extra,
+                adapter_names=[repro_adapter],
+                excluded_env_values=secret_values,
+            ).run(trigger="diagnosis-repro-after", selection=[repro_name])
+            timings["tests_ms"] += int((time.perf_counter() - repro_started) * 1000)
+            if _safe_path(work, repro_name).read_text(encoding="utf-8") != repro_content.replace(
+                "\r\n", "\n"
+            ):
+                return {
+                    "verdict": "unverified",
+                    "output": "reproduction changed during the test run",
+                    **artifact,
+                }
+            if _source_snapshot(work, paths) != patched_sources:
+                return {
+                    "verdict": "unverified",
+                    "output": "patched source changed during reproduction",
+                }
+            if (
+                repro_after.error
+                or not repro_after.totals.get("tests", 0)
+                or repro_after.totals.get("skipped", 0)
+            ):
+                return {
+                    "verdict": "unverified",
+                    "output": repro_after.error or "reproduction did not complete",
+                    **artifact,
+                }
+            repro_passed = not (
+                repro_after.totals.get("failed", 0) or repro_after.totals.get("errors", 0)
+            )
+            if not repro_passed:
+                return {
+                    "verdict": "no_effect",
+                    "output": "reproduction still fails after the patch",
+                    **artifact,
+                }
+        if not selected:
+            if _source_snapshot(root, [*paths, *([repro_name] if repro_name else [])]) != {
+                **original_sources,
+                **({repro_name: None} if repro_name else {}),
+            }:
+                return {"verdict": "unverified", "output": "target changed during verification"}
+            return {
+                "verdict": "fixed_with_repro",
+                "output": "reproduction failed before and passed after",
+                **artifact,
+            }
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return {
+                "verdict": "unverified",
+                "output": "verification time budget exceeded",
+                **artifact,
+            }
+        save_config(work_state, TestConfig(timeout_s=remaining))
         tests_started = time.perf_counter()
         try:
             summary = TestRunner(
                 work, work_state, extra_pythonpath=extra, excluded_env_values=secret_values
             ).run(trigger="diagnosis", selection=selected)
         finally:
-            timings["tests_ms"] = int((time.perf_counter() - tests_started) * 1000)
+            timings["tests_ms"] += int((time.perf_counter() - tests_started) * 1000)
         with Store(db_path(work_state)) as store:
             after = store.test_statuses_for_run(summary.run_id)
-        if _source_snapshot(root, paths) != original_sources:
+        if _source_snapshot(work, paths) != patched_sources:
+            return {
+                "verdict": "unverified",
+                "output": "patched source changed during selected tests",
+            }
+        if repro_name and _safe_path(work, repro_name).read_text(
+            encoding="utf-8"
+        ) != repro_content.replace("\r\n", "\n"):
+            return {"verdict": "unverified", "output": "reproduction changed during selected tests"}
+        if _source_snapshot(root, [*paths, *([repro_name] if repro_name else [])]) != {
+            **original_sources,
+            **({repro_name: None} if repro_name else {}),
+        }:
             return {"verdict": "unverified", "output": "target changed during verification"}
         # Several parameterized cases can map to one graph test ID. A later passing
         # case must not hide a failure from another case in the same run.
@@ -313,6 +577,8 @@ def _verify_patch(
         fixed = {test_id for test_id in failing if after.get(test_id) == "passed"}
         if regressions:
             verdict = "regressed"
+        elif repro_passed and fixed == failing and not (bad - all_failing):
+            verdict = "fixed_with_repro"
         elif runtime_root is not None and not failing:
             verdict = "unverified"
         elif fixed == failing and not (bad - all_failing):
@@ -363,6 +629,7 @@ def verify_patch(
     edits: list[dict[str, str]] | None = None,
     failure_ids: set[str] | None = None,
     runtime_root: str | None = None,
+    repro_test: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Return a verdict and timings for a patch tested only in a work copy."""
     timings = {"copy_ms": 0, "index_ms": 0, "tests_ms": 0}
@@ -380,6 +647,7 @@ def verify_patch(
             edits=edits,
             failure_ids=failure_ids,
             runtime_root=runtime_root,
+            repro_test=repro_test,
             timings=timings,
         )
     except (OSError, sqlite3.Error, subprocess.SubprocessError, ValueError) as exc:

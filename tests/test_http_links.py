@@ -159,3 +159,80 @@ def test_text_containing_fetch_is_not_a_call(tmp_path: Path) -> None:
     Indexer(root, state).index()
     with TestClient(create_app(root, state)) as client:
         assert client.get("/api/http").json()["unmatched"]["calls"] == []
+
+
+def test_wrappers_constants_methods_and_nested_wrappers(tmp_path: Path) -> None:
+    root, state = tmp_path / "repo", tmp_path / "state"
+    root.mkdir()
+    (root / "routes.py").write_text(
+        '@app.delete("/api/v1/items/{id}")\ndef remove(id): return id\n'
+        '@app.get("/api/v1/items/{id}")\ndef get(id): return id\n',
+        encoding="utf-8",
+    )
+    (root / "client.js").write_text(
+        'const API = "/api";\n'
+        'const BASE = API + "/v1";\n'
+        "async function api(path, options) { return fetch(path, options); }\n"
+        "function inner(path, options) { return api(path, options); }\n"
+        "function outer(path, options) { return inner(path, options); }\n"
+        'function deleteItem(id) { return outer(BASE + "/items/" + id, {method: "DELETE"}); }\n'
+        "function getItem(id) { return api(`${BASE}/items/${id}`); }\n",
+        encoding="utf-8",
+    )
+    Indexer(root, state).index()
+    with Store(db_path(state)) as store:
+        pairs = {(edge.src, edge.dst) for edge in store.edges() if edge.kind == "http"}
+    assert ("client.js::deleteItem", "routes.py::remove") in pairs
+    assert ("client.js::getItem", "routes.py::get") in pairs
+    assert ("client.js::deleteItem", "routes.py::get") not in pairs
+
+
+def test_wrapper_can_take_url_as_second_argument_and_cross_files(tmp_path: Path) -> None:
+    root, state = tmp_path / "repo", tmp_path / "state"
+    root.mkdir()
+    (root / "routes.py").write_text(
+        '@app.get("/health")\ndef health(): return 1\n', encoding="utf-8"
+    )
+    (root / "helpers.js").write_text(
+        "function request(method, path) { "
+        "const options = {method}; return fetch(path, options); }\n",
+        encoding="utf-8",
+    )
+    (root / "client.js").write_text(
+        'function check() { return request("GET", "/health"); }\n', encoding="utf-8"
+    )
+    Indexer(root, state).index()
+    with Store(db_path(state)) as store:
+        pairs = {(edge.src, edge.dst) for edge in store.edges() if edge.kind == "http"}
+    assert ("client.js::check", "routes.py::health") in pairs
+
+
+def test_ajax_object_wrapper_and_typescript(tmp_path: Path) -> None:
+    root, state = tmp_path / "repo", tmp_path / "state"
+    root.mkdir()
+    (root / "routes.py").write_text(
+        '@app.post("/api/items")\ndef post(): return 1\n', encoding="utf-8"
+    )
+    (root / "client.ts").write_text(
+        'function send(path: string) { return $.ajax({url: path, method: "POST"}); }\n'
+        'function go() { return send("/api/items"); }\n',
+        encoding="utf-8",
+    )
+    Indexer(root, state).index()
+    with Store(db_path(state)) as store:
+        pairs = {(edge.src, edge.dst) for edge in store.edges() if edge.kind == "http"}
+    assert ("client.ts::go", "routes.py::post") in pairs
+
+
+def test_arrow_wrapper(tmp_path: Path) -> None:
+    root, state = tmp_path / "repo", tmp_path / "state"
+    root.mkdir()
+    (root / "routes.py").write_text('@app.get("/items")\ndef items(): return 1\n', encoding="utf-8")
+    (root / "client.js").write_text(
+        'const api = (path) => fetch(path);\nfunction go() { return api("/items"); }\n',
+        encoding="utf-8",
+    )
+    Indexer(root, state).index()
+    with Store(db_path(state)) as store:
+        pairs = {(edge.src, edge.dst) for edge in store.edges() if edge.kind == "http"}
+    assert ("client.js::go", "routes.py::items") in pairs

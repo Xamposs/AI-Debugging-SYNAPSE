@@ -205,6 +205,55 @@ def select_tests(state_dir: Path, changed: list[str]) -> Selection:
     return Selection(test_ids=sorted(by_coverage | by_static), source=source)
 
 
+def untested_changes(state_dir: Path) -> list[dict[str, str]]:
+    """Return changed functions not covered or reached by any test within six edges."""
+    with Store(db_path(state_dir)) as store:
+        nodes = store.nodes()
+        edges = store.edges()
+        coverage = store.coverage_by_node()
+        events = store.events_since(0)
+    changed: set[str] = set()
+    for event in events:
+        if event.type != "node.changed":
+            continue
+        for item in event.payload.get("changes", []):
+            if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+                continue
+            if item.get("change") == "removed":
+                changed.discard(item["id"])
+            else:
+                changed.add(item["id"])
+    by_id = {node.id: node for node in nodes}
+    known_test_paths = {node.path for node in nodes if is_test_node(node)}
+    outgoing: dict[str, set[str]] = defaultdict(set)
+    for edge in edges:
+        if edge.kind in SIGNAL_KINDS:
+            outgoing[edge.src].add(edge.dst)
+    reached = _test_ids(nodes)
+    frontier = set(reached)
+    for _ in range(MAX_STATIC_STEPS):
+        following = {
+            target for source in frontier for target in outgoing.get(source, set())
+        } - reached
+        reached.update(following)
+        frontier = following
+        if not frontier:
+            break
+    return [
+        {"id": node.id, "path": node.path, "kind": node.kind}
+        for node in sorted(
+            (by_id[item] for item in changed if item in by_id), key=lambda item: item.id
+        )
+        if node.kind in {"function", "method"}
+        and not is_test_node(node)
+        and not any(
+            test_id.partition("::")[0] in known_test_paths
+            for test_id in coverage.get(node.id, set())
+        )
+        and node.id not in reached
+    ]
+
+
 def current_test_state(state_dir: Path) -> TestState:
     """Return the current failures and known tests, ignoring tests whose file was deleted.
 

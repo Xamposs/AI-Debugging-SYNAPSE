@@ -7,7 +7,7 @@ import json
 import os
 import tempfile
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -63,6 +63,7 @@ class LlmConfig(BaseModel):
     timeout_s: float = Field(default=180, gt=0)
     max_context_chars: int = Field(default=60000, ge=1)
     auto_diagnose: bool = False
+    default_mode: Literal["single", "pair", "pair_arbiter", "panel"] | None = None
     rules: str = ""
 
     @model_validator(mode="after")
@@ -75,6 +76,51 @@ class LlmConfig(BaseModel):
         if self.roles.arbiter and not self.roles.b:
             raise ValueError("roles.b is required when roles.arbiter is set")
         return self
+
+
+MODES = ("single", "pair", "pair_arbiter", "panel")
+
+
+def mode_options(config: LlmConfig) -> dict[str, dict[str, Any]]:
+    """Describe role availability and the true upper bound, including retries and follow-ups."""
+    required = {
+        "single": ("a",),
+        "pair": ("a", "b"),
+        "pair_arbiter": ("a", "b", "arbiter"),
+        "panel": ("a", "b", "arbiter"),
+    }
+    asks = {
+        "single": 2,
+        "pair": 2 * (1 + config.max_rounds),
+        "pair_arbiter": 2 * (1 + config.max_rounds) + 1,
+        "panel": 6,
+    }
+    assigned = config.roles.model_dump()
+    return {
+        mode: {
+            "available": all(assigned[role] for role in roles),
+            "reason": ", ".join(
+                f"role {role} is not configured" for role in roles if not assigned[role]
+            ),
+            "max_calls": asks[mode] * 3,
+        }
+        for mode, roles in required.items()
+    }
+
+
+def select_mode(config: LlmConfig, mode: str | None = None) -> str:
+    """Resolve and validate a per-run mode against the configured roles."""
+    options = mode_options(config)
+    selected = mode or config.default_mode
+    if selected is None:
+        selected = (
+            "pair_arbiter" if config.roles.arbiter else "pair" if config.roles.b else "single"
+        )
+    if selected not in options:
+        raise ValueError("invalid diagnosis mode")
+    if not options[selected]["available"]:
+        raise ValueError(str(options[selected]["reason"]))
+    return selected
 
 
 def load_config(config_dir: Path | None = None) -> LlmConfig:

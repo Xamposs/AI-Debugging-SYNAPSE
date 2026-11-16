@@ -16,20 +16,24 @@ from encomm_synapse.analysis import current_test_state
 from encomm_synapse.diagnosis.context import build_context, node_source
 from encomm_synapse.diagnosis.verify import verify_patch
 from encomm_synapse.llm.client import LlmError, complete
-from encomm_synapse.llm.config import LlmConfig, Provider, redact, secrets
+from encomm_synapse.llm.config import LlmConfig, Provider, redact, secrets, select_mode
 from encomm_synapse.paths import db_path
 from encomm_synapse.store import Store
 
 SYSTEM_RULES = """Answer with one JSON object only:
 {"root_cause_node": "<indexed node id>", "explanation": "...", "confidence": 0.0,
 "edits": [{"path": "<relative path>", "old": "<exact source>", "new": "<replacement>"}],
-"patch": "<alternative unified diff with a/ and b/ paths, or empty>"}.
+"patch": "<alternative unified diff with a/ and b/ paths, or empty>",
+"repro_test": {"path": "<new test file>", "content": "<minimal reproduction>"}}.
 Prefer edits: copy old exactly from the source in the context, with enough lines to be unique.
 Tests define correct behaviour. Never change, delete or weaken a test;
 a patch touching a test file is rejected.
+For a runtime problem always propose a minimal new reproduction test;
+for other problems it is optional.
+The reproduction must be a new test file in an existing test directory, never overwrite a file.
 Make the smallest patch that fixes the root cause, not the symptom.
-In a review round you see the other model's answer and real test results of both patches;
-keep or change your answer on evidence and say which in explanation."""
+In a review round you see the available answers and their real test results;
+review your own answer using that evidence and explain whether you changed it."""
 RETRY = (
     "Your previous answer could not be accepted; answer again with a valid JSON object "
     "and an indexed root_cause_node."
@@ -44,6 +48,13 @@ class Edit(BaseModel):
     new: str
 
 
+class ReproTest(BaseModel):
+    """A proposed new test, which is only created in a verification copy."""
+
+    path: str
+    content: str
+
+
 class Answer(BaseModel):
     """The constrained part of a model response."""
 
@@ -54,6 +65,7 @@ class Answer(BaseModel):
     patch: str = ""
     edits: list[Edit] | None = None
     choice: str | None = None
+    repro_test: ReproTest | None = None
 
 
 def parse_answer(text: str) -> Answer:
@@ -217,12 +229,20 @@ def diagnose(
     diagnosis_id: str | None = None,
     keep_work: bool = False,
     problem_id: str | None = None,
+    mode: str | None = None,
 ) -> dict[str, Any]:
     """Run the consensus protocol synchronously and persist its redacted evidence."""
     started = time.monotonic()
-    deadline = started + config.timeout_s * (2 + 2 * config.max_rounds + 1)
     if not config.roles.a:
         raise ValueError("roles.a must name a configured provider")
+    selected_mode = select_mode(config, mode)
+    budget = {
+        "single": 2,
+        "pair": 2 * (1 + config.max_rounds),
+        "pair_arbiter": 2 * (1 + config.max_rounds) + 1,
+        "panel": 6,
+    }[selected_mode]
+    deadline = started + config.timeout_s * budget * 2
     root, state = root.resolve(), state.resolve()
     if state == root or state.is_relative_to(root):
         raise ValueError("diagnosis state directory must be outside the target")
@@ -250,7 +270,15 @@ def diagnose(
         : config.max_context_chars
     ]
     (directory / "context.md").write_text(context, encoding="utf-8", newline="\n")
-    roles = {role: name for role, name in config.roles.model_dump().items() if name}
+    needed = {
+        "single": {"a"},
+        "pair": {"a", "b"},
+        "pair_arbiter": {"a", "b", "arbiter"},
+        "panel": {"a", "b", "arbiter"},
+    }[selected_mode]
+    roles = {
+        role: name for role, name in config.roles.model_dump().items() if name and role in needed
+    }
     history: list[dict[str, Any]] = []
 
     def event(kind: str, payload: dict[str, Any]) -> None:
@@ -261,6 +289,7 @@ def diagnose(
         "diagnosis.started",
         {
             "id": identifier,
+            "mode": selected_mode,
             "roles": {
                 role: {"provider": name, "model": config.providers[name].model}
                 for role, name in roles.items()
@@ -298,7 +327,12 @@ def diagnose(
                     "verdict": "invalid",
                 }
             )
-        if "error" not in record and role == "arbiter" and record.get("choice") in {"a", "b"}:
+        if (
+            "error" not in record
+            and selected_mode == "pair_arbiter"
+            and role == "arbiter"
+            and record.get("choice") in {"a", "b"}
+        ):
             record["verdict"] = "not_run"
         elif "error" not in record:
             remaining = deadline - time.monotonic()
@@ -317,6 +351,7 @@ def diagnose(
                     secret_values=tuple(hidden),
                     failure_ids=set(failure_ids) if problem_id is not None else None,
                     runtime_root=runtime_root,
+                    **({"repro_test": record["repro_test"]} if record.get("repro_test") else {}),
                     **({"edits": record["edits"]} if record.get("edits") is not None else {}),
                 )
             record["patch"] = ""
@@ -364,7 +399,9 @@ def diagnose(
             verified[role] = verify(answers[role], role, round_number)
         return verified
 
-    participants: list[str] = [role for role in ("a", "b") if role in roles]
+    participants: list[str] = [role for role in ("a", "b", "arbiter") if role in roles]
+    if selected_mode == "pair_arbiter":
+        participants.remove("arbiter")
     latest = ask_round(participants, 0, {role: context for role in participants})
     winner: dict[str, Any] | None = None
     status = "unverified"
@@ -372,19 +409,26 @@ def diagnose(
     def fixed_choice(records: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
         fixed = [
             records[role]
-            for role in ("a", "b")
-            if role in records and records[role].get("verdict") == "fixed"
+            for role in ("a", "b", "arbiter")
+            if role in records and records[role].get("verdict") in {"fixed", "fixed_with_repro"}
         ]
         return (
-            min(fixed, key=lambda item: (_changed_lines(item["patch"]), item["role"]))
+            min(
+                fixed,
+                key=lambda item: (
+                    item.get("verdict") != "fixed_with_repro",
+                    _changed_lines(item.get("patch", "")),
+                    participants.index(item["role"]),
+                ),
+            )
             if fixed
             else None
         )
 
     winner = fixed_choice(latest)
-    review_count = config.max_rounds if len(participants) == 2 else 1
+    review_count = config.max_rounds if selected_mode in {"pair", "pair_arbiter"} else 1
     for round_number in range(1, review_count + 1):
-        if winner is not None or time.monotonic() >= deadline:
+        if (winner is not None and selected_mode != "single") or time.monotonic() >= deadline:
             break
         prompts: dict[str, str] = {
             role: context
@@ -394,7 +438,19 @@ def diagnose(
             for role in participants
         }
         latest = ask_round(participants, round_number, prompts)
-        winner = fixed_choice(latest)
+        reviewed_winner = fixed_choice(latest)
+        if reviewed_winner is not None and (
+            winner is None
+            or (
+                reviewed_winner.get("verdict") != "fixed_with_repro",
+                _changed_lines(reviewed_winner.get("patch", "")),
+            )
+            < (
+                winner.get("verdict") != "fixed_with_repro",
+                _changed_lines(winner.get("patch", "")),
+            )
+        ):
+            winner = reviewed_winner
     if winner is not None:
         agree = (
             len(participants) == 2
@@ -405,6 +461,30 @@ def diagnose(
     elif len(participants) == 1:
         winner = latest["a"]
         status = "unverified"
+    elif selected_mode == "panel":
+        counts: dict[str, int] = {}
+        for record in latest.values():
+            node = record.get("root_cause_node")
+            if "error" not in record and isinstance(node, str):
+                counts[node] = counts.get(node, 0) + 1
+        majority = next((node for node, count in counts.items() if count >= 2), None)
+        if majority is None:
+            status = "disagreed"
+        else:
+            order = {"partial": 0, "no_effect": 1}
+            agreeing = [
+                record
+                for record in latest.values()
+                if "error" not in record and record.get("root_cause_node") == majority
+            ]
+            winner = min(
+                agreeing,
+                key=lambda item: (
+                    order.get(str(item.get("verdict")), 2),
+                    participants.index(item["role"]),
+                ),
+            )
+            status = "majority_unverified"
     else:
         a, b = latest["a"], latest["b"]
         valid = [record for record in (a, b) if "error" not in record]
@@ -427,7 +507,7 @@ def diagnose(
                 + '\nChoose "a", "b", or "own" in the choice field.'
             )
             arbiter = ask_round(["arbiter"], review_count + 1, {"arbiter": prompt})["arbiter"]
-            if arbiter.get("verdict") == "fixed":
+            if arbiter.get("verdict") in {"fixed", "fixed_with_repro"}:
                 winner, status = arbiter, "verified"
             elif arbiter.get("choice") in {"a", "b"} and "error" not in arbiter:
                 winner, status = latest[arbiter["choice"]], "arbitrated"
@@ -453,10 +533,12 @@ def diagnose(
     result: dict[str, Any] = _sanitize(
         {
             "id": identifier,
+            "mode": selected_mode,
             "status": status,
             "winner": winner.get("role") if winner else None,
             "root_cause_node": winner.get("root_cause_node") if winner else None,
             "explanation": winner.get("explanation") if winner else None,
+            "repro_test": winner.get("repro_test") if winner else None,
             "root_cause_location": location,
             "patch_path": str(directory / "winner.patch") if patch else None,
             "patch_changed_lines": _changed_lines(patch),

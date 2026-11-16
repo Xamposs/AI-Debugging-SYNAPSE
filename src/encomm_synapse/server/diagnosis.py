@@ -14,7 +14,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 
 from encomm_synapse.diagnosis.consensus import SYSTEM_RULES, diagnose
 from encomm_synapse.diagnosis.context import project_instructions
-from encomm_synapse.llm.config import load_config, redact, secrets
+from encomm_synapse.llm.config import load_config, mode_options, redact, secrets, select_mode
 from encomm_synapse.paths import db_path, default_config_dir
 from encomm_synapse.store import Store
 
@@ -44,7 +44,12 @@ class DiagnosisService:
         return results
 
     def start(
-        self, *, keep_work: bool = False, problem_id: str | None = None, automatic: bool = False
+        self,
+        *,
+        keep_work: bool = False,
+        problem_id: str | None = None,
+        automatic: bool = False,
+        mode: str | None = None,
     ) -> str:
         if self.state.resolve().is_relative_to(self.root.resolve()):
             raise ValueError("diagnosis state directory must be outside the target")
@@ -53,6 +58,7 @@ class DiagnosisService:
         config = load_config(self.config_dir)
         if not config.roles.a:
             raise ValueError("roles.a must name a configured provider")
+        select_mode(config, mode)
         if problem_id is not None:
             from encomm_synapse.problems import problems
 
@@ -71,6 +77,7 @@ class DiagnosisService:
                         config,
                         diagnosis_id=identifier,
                         keep_work=keep_work,
+                        **({"mode": mode} if mode is not None else {}),
                         **({"problem_id": problem_id} if problem_id is not None else {}),
                     )
                 except Exception as exc:
@@ -160,7 +167,14 @@ def install_diagnosis_api(app: FastAPI, service: DiagnosisService) -> None:
             problem_id = body.get("problem_id") if body else None
             if problem_id is not None and not isinstance(problem_id, str):
                 raise ValueError("invalid problem id")
-            identifier = service.start(problem_id=problem_id)
+            mode = body.get("mode") if body else None
+            if mode is not None and not isinstance(mode, str):
+                raise ValueError("invalid diagnosis mode")
+            identifier = (
+                service.start(problem_id=problem_id)
+                if mode is None
+                else service.start(problem_id=problem_id, mode=mode)
+            )
         except LookupError as exc:
             raise HTTPException(status_code=404, detail="unknown problem") from exc
         except ValueError as exc:
@@ -185,6 +199,16 @@ def install_diagnosis_api(app: FastAPI, service: DiagnosisService) -> None:
             + "\n\n"
             + redact(project_instructions(service.root), secrets(config))
         }
+
+    @app.get("/api/diagnoses/modes")
+    def diagnosis_modes() -> dict[str, Any]:
+        config = load_config(service.config_dir)
+        options = mode_options(config)
+        try:
+            default = select_mode(config)
+        except ValueError:
+            default = None
+        return {"default": default, "modes": options}
 
     @app.get("/api/diagnoses/{identifier}")
     def diagnosis(identifier: str) -> dict[str, Any]:

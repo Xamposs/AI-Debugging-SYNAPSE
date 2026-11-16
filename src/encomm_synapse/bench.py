@@ -309,8 +309,17 @@ def _write_reports(report: BenchReport) -> None:
         if comparison:
             rows.append("### Comparison")
             rows.append("")
-            for key, values in comparison.items():
-                rows.append(f"- {key}: {', '.join(values) if values else 'none'}")
+            modes = list(report.diagnosis["modes"])
+            rows.append("| Mutant | " + " | ".join(modes) + " |")
+            rows.append("| --- | " + " | ".join("---" for _ in modes) + " |")
+            for mutant, values in comparison.get("per_mutant", {}).items():
+                cells = [
+                    f"{values[mode]['status']} ({values[mode]['verdict']})"
+                    if mode in values
+                    else "—"
+                    for mode in modes
+                ]
+                rows.append("| " + mutant + " | " + " | ".join(cells) + " |")
             rows.append("")
         rows.extend(["### Diagnosis per mutant", ""])
         for record in report.diagnosis["mutants"]:
@@ -336,7 +345,9 @@ def run_benchmark(
     test_paths: Sequence[str] = (),
     include_uncovered: bool = False,
     diagnose: bool = False,
-    diagnose_mode: Literal["consensus", "single", "compare"] = "consensus",
+    diagnose_mode: Literal[
+        "consensus", "single", "pair", "pair_arbiter", "panel", "compare"
+    ] = "consensus",
     yes: bool = False,
     llm_config: LlmConfig | None = None,
     before_diagnosis: Callable[[dict[str, Any]], None] | None = None,
@@ -355,15 +366,20 @@ def run_benchmark(
     diagnosis_records: list[dict[str, Any]] = []
     if diagnose:
         from encomm_synapse.bench_diagnosis import expected_calls
+        from encomm_synapse.llm.config import mode_options, select_mode
 
         if max_mutants is None:
             raise ValueError("--max-mutants is required for diagnosis benchmarks")
         config = llm_config or load_llm_config()
         if not config.roles.a:
             raise ValueError("roles.a must name a configured provider")
-        if diagnose_mode not in {"consensus", "single", "compare"}:
+        if diagnose_mode not in {"consensus", "single", "pair", "pair_arbiter", "panel", "compare"}:
             raise ValueError("invalid diagnosis mode")
-        modes = ["consensus", "single"] if diagnose_mode == "compare" else [diagnose_mode]
+        if diagnose_mode == "compare":
+            modes = [name for name, info in mode_options(config).items() if info["available"]]
+        else:
+            select_mode(config, None if diagnose_mode == "consensus" else diagnose_mode)
+            modes = [diagnose_mode]
         calls = expected_calls(config, diagnose_mode, max_mutants)
         print(f"Maximum model calls: {calls}", flush=True)
         if calls > 20 and not yes:
