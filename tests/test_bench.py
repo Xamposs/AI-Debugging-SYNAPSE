@@ -193,3 +193,18 @@ def test_filtering_precedes_sampling_and_is_reported(
     assert "Uncovered sites dropped: 1" in (report.report_dir / "report.md").read_text(
         encoding="utf-8"
     )
+
+
+def test_source_comparison_ignores_formatting_but_not_literal_content() -> None:
+    from encomm_synapse.bench_diagnosis import _function_source, _source_tokens
+
+    assert _source_tokens("def f():\n    return 1 + 2\n") == _source_tokens(
+        "def f( ):\n  return 1+2\n"
+    )
+    assert _source_tokens('def f():\n    return "a b"\n') != _source_tokens(
+        'def f():\n    return "ab"\n'
+    )
+    original = _function_source("@deco(1)\ndef f():\n    return 1\n", "module.py::f")
+    changed = _function_source("@deco(2)\ndef f():\n    return 1\n", "module.py::f")
+    assert original is not None and changed is not None
+    assert _source_tokens(original) != _source_tokens(changed)

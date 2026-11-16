@@ -10,7 +10,7 @@ import shutil
 import time
 import uuid
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, cast
@@ -23,6 +23,8 @@ from encomm_synapse.analysis import (
     suspects,
 )
 from encomm_synapse.graph.indexer import SKIP_DIRS, Indexer
+from encomm_synapse.llm.config import LlmConfig, redact, secrets
+from encomm_synapse.llm.config import load_config as load_llm_config
 from encomm_synapse.model import Node
 from encomm_synapse.paths import db_path
 from encomm_synapse.runner.junit import parse_junit
@@ -72,6 +74,7 @@ class BenchReport:
     summary: dict[str, int]
     include_uncovered: bool = False
     uncovered_dropped: int = 0
+    diagnosis: dict[str, Any] | None = None
 
 
 OPPOSITES: dict[type[ast.AST], type[ast.AST]] = {
@@ -248,6 +251,7 @@ def _write_reports(report: BenchReport) -> None:
         "include_uncovered": report.include_uncovered,
         "uncovered_dropped": report.uncovered_dropped,
         "mutants": [asdict(item) for item in report.mutants],
+        "diagnosis": report.diagnosis,
     }
     (report.report_dir / "report.json").write_text(
         json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n"
@@ -295,6 +299,23 @@ def _write_reports(report: BenchReport) -> None:
             )
             + " |"
         )
+    if report.diagnosis is not None:
+        rows.extend(["", "## Diagnosis", ""])
+        for mode, summary in report.diagnosis["modes"].items():
+            rows.extend([f"### {mode}", ""])
+            rows.extend(f"- {key}: {value}" for key, value in summary.items())
+            rows.append("")
+        comparison = report.diagnosis["comparison"]
+        if comparison:
+            rows.append("### Comparison")
+            rows.append("")
+            for key, values in comparison.items():
+                rows.append(f"- {key}: {', '.join(values) if values else 'none'}")
+            rows.append("")
+        rows.extend(["### Diagnosis per mutant", ""])
+        for record in report.diagnosis["mutants"]:
+            description = json.dumps(record, ensure_ascii=False)
+            rows.append(f"- {record['mutant_id']} ({record['mode']}): {description}")
     (report.report_dir / "report.md").write_text(
         "\n".join(rows) + "\n", encoding="utf-8", newline="\n"
     )
@@ -314,6 +335,11 @@ def run_benchmark(
     scope: str | None = None,
     test_paths: Sequence[str] = (),
     include_uncovered: bool = False,
+    diagnose: bool = False,
+    diagnose_mode: Literal["consensus", "single", "compare"] = "consensus",
+    yes: bool = False,
+    llm_config: LlmConfig | None = None,
+    before_diagnosis: Callable[[dict[str, Any]], None] | None = None,
 ) -> BenchReport:
     """Benchmark mutations in a temporary project copy; never alter the observed target."""
     root = root.resolve()
@@ -324,6 +350,24 @@ def run_benchmark(
         raise ValueError("benchmark state directory must be outside the target")
     if max_mutants is not None and max_mutants < 0:
         raise ValueError("max_mutants must be non-negative")
+    config: LlmConfig | None = None
+    modes: list[str] = []
+    diagnosis_records: list[dict[str, Any]] = []
+    if diagnose:
+        from encomm_synapse.bench_diagnosis import expected_calls
+
+        if max_mutants is None:
+            raise ValueError("--max-mutants is required for diagnosis benchmarks")
+        config = llm_config or load_llm_config()
+        if not config.roles.a:
+            raise ValueError("roles.a must name a configured provider")
+        if diagnose_mode not in {"consensus", "single", "compare"}:
+            raise ValueError("invalid diagnosis mode")
+        modes = ["consensus", "single"] if diagnose_mode == "compare" else [diagnose_mode]
+        calls = expected_calls(config, diagnose_mode, max_mutants)
+        print(f"Maximum model calls: {calls}", flush=True)
+        if calls > 20 and not yes:
+            raise ValueError("more than 20 model calls are possible; pass --yes")
     for test_path in test_paths:
         path = PurePosixPath(test_path.replace("\\", "/").split("::", 1)[0])
         if path.is_absolute() or ".." in path.parts or ":" in str(path):
@@ -333,7 +377,21 @@ def run_benchmark(
     copied, state = report_dir / "repo", report_dir / "state"
     report_dir.mkdir(parents=True)
     try:
-        shutil.copytree(root, copied, ignore=_ignore)
+        hidden = secrets(config) if config is not None else []
+        needles = [value.encode("utf-8") for value in hidden]
+
+        def copy_without_secrets(source: str, destination: str) -> str:
+            data = Path(source).read_bytes()
+            if any(needle in data or needle in source.encode("utf-8") for needle in needles):
+                raise ValueError("target contains configured credentials")
+            Path(destination).write_bytes(data)
+            shutil.copystat(source, destination)
+            return destination
+
+        if needles:
+            shutil.copytree(root, copied, ignore=_ignore, copy_function=copy_without_secrets)
+        else:
+            shutil.copytree(root, copied, ignore=_ignore)
         extra = [copied]
         if (copied / "src").is_dir():
             extra.append(copied / "src")
@@ -341,7 +399,13 @@ def run_benchmark(
         with Store(db_path(state)) as store:
             if not any(node.lang == "python" for node in store.nodes()):
                 raise ValueError("benchmark supports Python projects only")
-        runner = TestRunner(copied, state, extra_pythonpath=extra, adapter_names=("pytest",))
+        runner = TestRunner(
+            copied,
+            state,
+            extra_pythonpath=extra,
+            adapter_names=("pytest",),
+            excluded_env_values=tuple(hidden),
+        )
         baseline = runner.run(trigger="bench-baseline", selection=list(test_paths) or None)
         if baseline.error:
             raise RuntimeError(f"baseline run failed: {baseline.error}")
@@ -403,10 +467,48 @@ def run_benchmark(
                     if outcome.totals["failed"] or outcome.totals["errors"]:
                         status = "detected"
                         ochiai, combined, path_hit = _ranks(state, site.node_id, outcome.failures)
+                        if config is not None:
+                            from encomm_synapse.bench_diagnosis import measure
+
+                            mutant_info = {**asdict(site), "tests_run": tests, "status": status}
+                            for mode in modes:
+                                diagnosis_started = time.perf_counter()
+                                try:
+                                    diagnosis_records.append(
+                                        measure(
+                                            copied,
+                                            state,
+                                            report_dir,
+                                            mutant_info,
+                                            original,
+                                            config,
+                                            mode,
+                                            before_diagnosis,
+                                        )
+                                    )
+                                except Exception as exc:
+                                    diagnosis_records.append(
+                                        {
+                                            "mutant_id": site.id,
+                                            "mode": mode,
+                                            "status": "error",
+                                            "winner_verdict": None,
+                                            "root_found": False,
+                                            "fixed": False,
+                                            "restores_original": False,
+                                            "model_calls": None,
+                                            "usage": {},
+                                            "tokens": None,
+                                            "seconds": time.perf_counter() - diagnosis_started,
+                                            "verification_timings": [],
+                                            "error": redact(str(exc), secrets(config)),
+                                        }
+                                    )
                     else:
                         status = "survived"
                 except Exception as exc:
-                    status, error = "error", f"{type(exc).__name__}: {exc}"
+                    message = f"{type(exc).__name__}: {exc}"
+                    status, error = "error", redact(message, secrets(config)) if config else message
                 finally:
                     if original is not None:
                         file.write_bytes(original)
@@ -430,6 +532,11 @@ def run_benchmark(
                     error,
                 )
             )
+        diagnosis_summary = None
+        if config is not None:
+            from encomm_synapse.bench_diagnosis import summarize
+
+            diagnosis_summary = summarize(diagnosis_records, modes)
         report = BenchReport(
             bench_id,
             report_dir,
@@ -438,6 +545,7 @@ def run_benchmark(
             _summary(mutants),
             include_uncovered,
             uncovered_dropped,
+            diagnosis_summary,
         )
         _write_reports(report)
         return report

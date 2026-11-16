@@ -2,45 +2,29 @@
 
 from __future__ import annotations
 
-import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import time
+import uuid
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from encomm_synapse.analysis import current_test_state, is_test_node, select_tests
-from encomm_synapse.bench import _ignore
-from encomm_synapse.diagnosis.patching import apply_diff, apply_edits, canonical_diff
+from encomm_synapse.diagnosis.patching import (
+    apply_diff,
+    apply_edits,
+    canonical_diff,
+    normalize_patch,
+)
+from encomm_synapse.diagnosis.work import backup_state, mark_dirty, restore, sync
 from encomm_synapse.graph.indexer import Indexer
 from encomm_synapse.paths import db_path
 from encomm_synapse.runner import adapters
 from encomm_synapse.runner.adapters import TestConfig, save_config
-from encomm_synapse.runner.run import TestRunner
+from encomm_synapse.runner.run import RunBusyError, RunLock, TestRunner
 from encomm_synapse.store import Store
-
-
-def _contains_secret(root: Path, values: tuple[str, ...]) -> bool:
-    """Avoid copying configured credentials from a target into diagnosis artifacts."""
-    needles = [value.encode("utf-8") for value in values if value]
-    if not needles:
-        return False
-    overlap = max(len(value) for value in needles) - 1
-    for current, directories, files in os.walk(root, followlinks=False):
-        ignored = _ignore(current, directories + files)
-        directories[:] = [name for name in directories if name not in ignored]
-        for name in files:
-            if name in ignored:
-                continue
-            with (Path(current) / name).open("rb") as stream:
-                previous = b""
-                while chunk := stream.read(65536):
-                    data = previous + chunk
-                    if any(needle in data for needle in needles):
-                        return True
-                    previous = data[-overlap:] if overlap else b""
-    return False
 
 
 def _test_path(path: str) -> bool:
@@ -122,7 +106,22 @@ def patch_paths(patch: str) -> list[str] | None:
     return paths or None
 
 
-def verify_patch(
+def _source_snapshot(root: Path, paths: list[str]) -> dict[str, bytes | None]:
+    """Read affected source bytes, rejecting paths replaced by symlinks."""
+    result: dict[str, bytes | None] = {}
+    for name in paths:
+        relative = PurePosixPath(name)
+        path = root / name
+        if not path.resolve().is_relative_to(root) or any(
+            root.joinpath(*relative.parts[:index]).is_symlink()
+            for index in range(1, len(relative.parts) + 1)
+        ):
+            raise ValueError("target changed during verification")
+        result[name] = path.read_bytes() if path.is_file() else None
+    return result
+
+
+def _verify_patch(
     root: Path,
     state: Path,
     directory: Path,
@@ -134,9 +133,13 @@ def verify_patch(
     keep_work: bool = False,
     secret_values: tuple[str, ...] = (),
     edits: list[dict[str, str]] | None = None,
+    timings: dict[str, int],
 ) -> dict[str, Any]:
     """Return a verdict backed by selected tests, never applying a patch to the target."""
     deadline = time.monotonic() + timeout
+    root, state = root.resolve(), state.resolve()
+    if state.is_relative_to(root):
+        return {"verdict": "unverified", "output": "state directory is inside target"}
     if edits is not None:
         if not edits:
             return {"verdict": "empty", "output": ""}
@@ -151,6 +154,7 @@ def verify_patch(
     else:
         if not patch.strip():
             return {"verdict": "empty", "output": ""}
+        patch = normalize_patch(patch)
         paths = patch_paths(patch)
     if paths is None:
         return {"verdict": "does_not_apply", "output": "unsupported or unsafe diff"}
@@ -163,7 +167,6 @@ def verify_patch(
     git = adapters.resolve_tool("git")
     if not git:
         return {"verdict": "unverified", "output": "git not found"}
-    root = root.resolve()
     directory = directory.resolve()
     for name in paths:
         source = root / name
@@ -179,18 +182,45 @@ def verify_patch(
         return {"verdict": "unverified", "output": "diagnosis directory is inside target"}
     if role not in {"a", "b", "arbiter"} or round_number < 0:
         return {"verdict": "unverified", "output": "invalid verification identity"}
-    work = directory / f"work-{role}-{round_number}"
-    work_state = directory / f"work-{role}-{round_number}-state"
+    base = state / "work"
+    work, work_meta = base / role, base / f"{role}-state"
+    work_state = work_meta / "runs" / uuid.uuid4().hex
+    for candidate in (
+        base,
+        work,
+        work_meta,
+        work_meta / "runs",
+        work_state,
+        base / "locks",
+        base / "locks" / role,
+    ):
+        if candidate.is_symlink() or not candidate.resolve().is_relative_to(state):
+            return {"verdict": "unverified", "output": "unsafe work directory"}
+    lock = RunLock(base / "locks" / role, uuid.uuid4().hex, timeout)
     try:
-        if _contains_secret(root, secret_values):
-            return {"verdict": "unverified", "output": "target contains configured credentials"}
-        shutil.copytree(root, work, ignore=_ignore)
+        lock.acquire()
+    except RunBusyError:
+        return {"verdict": "unverified", "output": "verification role is already in use"}
+    try:
+        copy_started = time.perf_counter()
+        try:
+            work.mkdir(parents=True, exist_ok=True)
+            work_meta.mkdir(parents=True, exist_ok=True)
+            restore(root, work, work_meta, secret_values)
+            sync(root, work, work_meta, secret_values)
+            backup_state(state, work_state)
+        finally:
+            timings["copy_ms"] = int((time.perf_counter() - copy_started) * 1000)
         if time.monotonic() >= deadline:
             return {"verdict": "unverified", "output": "verification time budget exceeded"}
+        original_sources = _source_snapshot(root, paths)
+        if _source_snapshot(work, paths) != original_sources:
+            return {"verdict": "unverified", "output": "target changed during synchronization"}
         for path in paths:
             target = (work / path).resolve()
             if not target.is_relative_to(work):
                 return {"verdict": "does_not_apply", "output": "diff path escapes work copy"}
+        mark_dirty(work_meta, paths)
         try:
             if edits is not None:
                 apply_edits(work, edits)
@@ -206,6 +236,8 @@ def verify_patch(
                             after_bytes = target.read_bytes().replace(b"\r\n", b"\n")
                             target.write_bytes(after_bytes.replace(b"\n", b"\r\n"))
             canonical = canonical_diff(root, work, paths)
+            if _source_snapshot(root, paths) != original_sources:
+                return {"verdict": "unverified", "output": "target changed during verification"}
         except (ValueError, UnicodeError) as exc:
             return {"verdict": "does_not_apply", "output": str(exc)}
         artifact = {"patch": canonical, "apply_strategy": strategy}
@@ -218,7 +250,11 @@ def verify_patch(
                 "output": "no previously failing tests are known",
                 **artifact,
             }
-        Indexer(work, work_state).index()
+        index_started = time.perf_counter()
+        try:
+            Indexer(work, work_state).index_files(paths)
+        finally:
+            timings["index_ms"] = int((time.perf_counter() - index_started) * 1000)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return {
@@ -228,11 +264,23 @@ def verify_patch(
             }
         save_config(work_state, TestConfig(timeout_s=remaining))
         extra = [work, *([work / "src"] if (work / "src").is_dir() else [])]
-        summary = TestRunner(
-            work, work_state, extra_pythonpath=extra, excluded_env_values=secret_values
-        ).run(trigger="diagnosis", selection=selected)
+        tests_started = time.perf_counter()
+        try:
+            summary = TestRunner(
+                work, work_state, extra_pythonpath=extra, excluded_env_values=secret_values
+            ).run(trigger="diagnosis", selection=selected)
+        finally:
+            timings["tests_ms"] = int((time.perf_counter() - tests_started) * 1000)
         with Store(db_path(work_state)) as store:
-            after = store.test_statuses()
+            after = store.test_statuses_for_run(summary.run_id)
+        if _source_snapshot(root, paths) != original_sources:
+            return {"verdict": "unverified", "output": "target changed during verification"}
+        # Several parameterized cases can map to one graph test ID. A later passing
+        # case must not hide a failure from another case in the same run.
+        for failure in summary.failures:
+            test_id = failure.get("test_id")
+            if isinstance(test_id, str):
+                after[test_id] = "failed"
         log_path = work_state / f"test-{summary.run_id}.log"
         output = (
             log_path.read_text(encoding="utf-8", errors="replace")[-4000:]
@@ -243,6 +291,13 @@ def verify_patch(
             return {
                 "verdict": "unverified",
                 "output": summary.error or "selected tests did not all run",
+                "test_output": output,
+                **artifact,
+            }
+        if any(after[test_id] not in {"passed", "failed", "error"} for test_id in selected):
+            return {
+                "verdict": "unverified",
+                "output": "selected tests did not all produce a pass or failure",
                 "test_output": output,
                 **artifact,
             }
@@ -264,9 +319,56 @@ def verify_patch(
             "patch": canonical,
             "apply_strategy": strategy,
         }
-    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+    except (OSError, sqlite3.Error, subprocess.SubprocessError, ValueError) as exc:
+        if str(exc) == "target contains configured credentials" and work.exists():
+            shutil.rmtree(work)
         return {"verdict": "unverified", "output": str(exc)}
     finally:
-        if not keep_work:
-            shutil.rmtree(work, ignore_errors=True)
-            shutil.rmtree(work_state, ignore_errors=True)
+        try:
+            if not keep_work and work.is_dir() and work_meta.is_dir():
+                cleanup_started = time.perf_counter()
+                try:
+                    restore(root, work, work_meta, secret_values)
+                    sync(root, work, work_meta, secret_values)
+                except ValueError as exc:
+                    if str(exc) == "target contains configured credentials":
+                        shutil.rmtree(work)
+                    raise
+                finally:
+                    timings["copy_ms"] += int((time.perf_counter() - cleanup_started) * 1000)
+        finally:
+            lock.release()
+
+
+def verify_patch(
+    root: Path,
+    state: Path,
+    directory: Path,
+    role: str,
+    round_number: int,
+    patch: str,
+    *,
+    timeout: float,
+    keep_work: bool = False,
+    secret_values: tuple[str, ...] = (),
+    edits: list[dict[str, str]] | None = None,
+) -> dict[str, Any]:
+    """Return a verdict and timings for a patch tested only in a work copy."""
+    timings = {"copy_ms": 0, "index_ms": 0, "tests_ms": 0}
+    try:
+        result = _verify_patch(
+            root,
+            state,
+            directory,
+            role,
+            round_number,
+            patch,
+            timeout=timeout,
+            keep_work=keep_work,
+            secret_values=secret_values,
+            edits=edits,
+            timings=timings,
+        )
+    except (OSError, sqlite3.Error, subprocess.SubprocessError, ValueError) as exc:
+        result = {"verdict": "unverified", "output": str(exc)}
+    return {**result, **timings}

@@ -99,6 +99,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--include-uncovered", action="store_true", help="sample uncovered sites too"
     )
     bench_parser.add_argument("--state-dir", default=None, help="override the state directory")
+    bench_parser.add_argument("--diagnose", action="store_true", help="diagnose detected mutants")
+    bench_parser.add_argument(
+        "--diagnose-mode", choices=("consensus", "single", "compare"), default="consensus"
+    )
+    bench_parser.add_argument("--yes", action="store_true", help="allow more than 20 model calls")
 
     doctor_parser = commands.add_parser("doctor", help="check local project prerequisites")
     doctor_parser.add_argument("path", nargs="?", default=".")
@@ -285,6 +290,9 @@ def main(argv: list[str] | None = None) -> int:
                 scope=args.scope,
                 test_paths=args.tests,
                 include_uncovered=args.include_uncovered,
+                diagnose=args.diagnose,
+                diagnose_mode=args.diagnose_mode,
+                yes=args.yes,
             )
         except (OSError, RuntimeError, ValueError) as exc:
             print(f"error: {exc}", file=sys.stderr)
@@ -293,6 +301,12 @@ def main(argv: list[str] | None = None) -> int:
             print(line)
         print(f"sampling: {'including uncovered' if report.include_uncovered else 'covered only'}")
         print(f"uncovered sites dropped: {report.uncovered_dropped}")
+        if report.diagnosis is not None:
+            print("diagnosis: " + json.dumps(report.diagnosis["modes"], ensure_ascii=False))
+            if report.diagnosis["comparison"]:
+                print(
+                    "comparison: " + json.dumps(report.diagnosis["comparison"], ensure_ascii=False)
+                )
         print(f"report: {report.report_dir}")
         return 0
 
@@ -307,7 +321,11 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(doctor_report, ensure_ascii=False))
         else:
             for key, value in doctor_report.items():
-                print(f"{key}: {json.dumps(value, ensure_ascii=False)}")
+                if key == "mcp":
+                    for agent, command in value.items():
+                        print(f"\n{agent}:\n{command}")
+                else:
+                    print(f"{key}: {json.dumps(value, ensure_ascii=False)}")
         return int(missing(doctor_report))
 
     if args.command == "diagnose":

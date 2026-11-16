@@ -92,24 +92,35 @@ def _ask(
     user_rules: str = "",
 ) -> dict[str, Any]:
     started = time.monotonic()
+    model_calls = 0
+    usage: dict[str, int] = {}
     for attempt in range(2):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return {"error": "diagnosis time budget exceeded", "verdict": "invalid"}
+            return {
+                "error": "diagnosis time budget exceeded",
+                "verdict": "invalid",
+                "model_calls": model_calls,
+                "usage": usage,
+            }
         try:
+            model_calls += 1
             text = complete(
                 provider,
                 SYSTEM_RULES + ("\n\nUser rules\n" + user_rules if user_rules else ""),
                 user + ("\n\n" + RETRY if attempt else ""),
                 min(timeout, remaining),
             )
+            for key, count in getattr(text, "usage", {}).items():
+                usage[key] = usage.get(key, 0) + count
             answer = parse_answer(text)
             if valid_nodes is not None and answer.root_cause_node not in valid_nodes:
                 raise ValueError("root cause is not in context")
             return {
                 **answer.model_dump(),
                 "duration_ms": int((time.monotonic() - started) * 1000),
-                "usage": getattr(text, "usage", {}),
+                "usage": usage,
+                "model_calls": model_calls,
             }
         except (ValidationError, ValueError):
             if attempt:
@@ -117,14 +128,23 @@ def _ask(
                     "error": "invalid JSON answer",
                     "verdict": "invalid",
                     "duration_ms": int((time.monotonic() - started) * 1000),
+                    "model_calls": model_calls,
+                    "usage": usage,
                 }
         except LlmError as exc:
             return {
                 "error": str(exc),
                 "verdict": "invalid",
                 "duration_ms": int((time.monotonic() - started) * 1000),
+                "model_calls": model_calls,
+                "usage": usage,
             }
-    return {"error": "invalid JSON answer", "verdict": "invalid"}
+    return {
+        "error": "invalid JSON answer",
+        "verdict": "invalid",
+        "model_calls": model_calls,
+        "usage": usage,
+    }
 
 
 def _changed_lines(patch: str) -> int:
@@ -203,6 +223,9 @@ def diagnose(
                 "round": round_number,
                 "provider": roles[role],
                 "model": config.providers[roles[role]].model,
+                "copy_ms": 0,
+                "index_ms": 0,
+                "tests_ms": 0,
             }
         )
         record = _sanitize(record, hidden)

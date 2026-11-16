@@ -146,3 +146,36 @@ def test_doctor_json_reports_missing_grammar(
     assert result["grammars"] == [{"language": "python", "status": "missing"}]
     assert result["state"]["size_bytes"] == 0
     assert set(result["mcp"]) == {"Codex", "Claude Code", "OpenCode"}
+
+
+def test_doctor_treats_data_and_markup_grammars_as_informational(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from encomm_synapse import doctor
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    names = ["json", "yaml", "toml", "csv", "markdown", "vimdoc", "diff", "html", "css", "xml"]
+    for name in names:
+        (root / name).write_text("data", encoding="utf-8")
+    monkeypatch.setattr(doctor, "detect_language", lambda path: Path(path).name)
+    monkeypatch.setattr(doctor, "downloaded_languages", lambda: set())
+    assert cli.main(["doctor", str(root), "--state-dir", str(tmp_path / "state"), "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert {item["language"] for item in report["grammars"]} == set(names)
+    assert all(item["status"] == "warning" for item in report["grammars"])
+
+
+def test_doctor_prints_copyable_agent_registration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from encomm_synapse import doctor
+
+    root = tmp_path / "project with spaces"
+    root.mkdir()
+    monkeypatch.setattr(doctor, "downloaded_languages", set)
+    assert cli.main(["doctor", str(root), "--state-dir", str(tmp_path / "state")]) == 0
+    output = capsys.readouterr().out
+    assert 'Codex:\n[mcp_servers.synapse]\ncommand = "synapse"\nargs = ' in output
+    assert "Claude Code:\nclaude mcp add synapse -- synapse mcp " in output
+    assert 'OpenCode:\n{\n  "mcp": {' in output

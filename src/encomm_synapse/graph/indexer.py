@@ -360,6 +360,48 @@ class Indexer:
         summary, _changes = self.index_with_changes()
         return summary
 
+    def index_files(self, paths: list[str]) -> None:
+        """Re-index only the named relative paths in an already populated work state."""
+        registry = languages.LanguageRegistry()
+        with Store(db_path(self.state_dir)) as store:
+            existing = {record.path for record in store.files()}
+            for rel in sorted(set(paths)):
+                pure = PurePosixPath(rel)
+                path = (self.root / rel).resolve()
+                if (
+                    pure.is_absolute()
+                    or ".." in pure.parts
+                    or not path.is_relative_to(self.root.resolve())
+                ):
+                    raise ValueError("index path escapes root")
+                if not path.is_file():
+                    if rel in existing:
+                        store.remove_file(rel)
+                    continue
+                data = path.read_bytes()
+                lang = languages.detect_language(str(path))
+                plan = registry.plan(lang, len(data)) if lang else None
+                if lang is None or plan is None:
+                    if rel in existing:
+                        store.remove_file(rel)
+                    continue
+                nodes, contains, refs, hashes, imports = _analyze(rel, lang, data, plan)
+                store.replace_file(
+                    FileRecord(
+                        path=rel,
+                        lang=lang,
+                        sha256=hashlib.sha256(data).hexdigest(),
+                        size=len(data),
+                        line_count=_line_count(data),
+                    ),
+                    nodes,
+                    contains,
+                    refs,
+                    hashes,
+                    imports,
+                )
+            resolve_references(store)
+
     def index_with_changes(self) -> tuple[IndexSummary, list[NodeChange]]:
         """Index ``root`` and return the summary plus node-level changes."""
         started = time.perf_counter()

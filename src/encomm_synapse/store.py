@@ -536,6 +536,13 @@ class Store:
         rows = self._db().execute("SELECT test_id, status FROM test_status")
         return {row["test_id"]: row["status"] for row in rows}
 
+    def test_statuses_for_run(self, run_id: str) -> dict[str, str]:
+        """Return only test results produced by a particular run."""
+        rows = self._db().execute(
+            "SELECT test_id, status FROM test_status WHERE run_id = ?", (run_id,)
+        )
+        return {row["test_id"]: row["status"] for row in rows}
+
     def test_details(self) -> dict[str, str]:
         """Return test id -> stored ``test.result`` payload as JSON, for tests that have one."""
         rows = self._db().execute(
