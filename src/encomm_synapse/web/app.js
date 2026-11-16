@@ -1258,6 +1258,19 @@ function renderFailures() {
       link.rel = "noopener";
       panel.append(link);
     }
+    if (problem.proven_culprit) {
+      panel.append(element("div", "problem-badge", "Proven culprit"));
+      panel.append(element("pre", "", problem.proven_culprit.diff));
+    }
+    if (problem.kind === "regression") {
+      const isolate = element("button", "problem-link", "Isolate");
+      isolate.type = "button";
+      isolate.addEventListener("click", async () => {
+        const response = await fetch(`api/problems/${encodeURIComponent(problem.id)}/isolate`, {method: "POST"});
+        isolate.textContent = response.ok ? "Isolating…" : "Could not start isolation";
+      });
+      panel.append(isolate);
+    }
     const diagnose = element("button", "problem-link", "Diagnose this problem");
     diagnose.type = "button";
     diagnose.addEventListener("click", () => {
@@ -1558,6 +1571,10 @@ function memberForChange(change) {
 }
 
 function handleEvent(event) {
+  if (event.type === "culprit.isolated") {
+    loadProblems();
+    return;
+  }
   if (event.type === "untested.updated") {
     state.untested = Array.isArray(event.payload && event.payload.nodes) ? event.payload.nodes : [];
     renderUntested();

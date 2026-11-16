@@ -154,6 +154,11 @@ def build_context(root: Path, state: Path, limit: int, problem_id: str | None = 
                 f"Runtime trace:\n{runtime.get('trace', '')}\n"
                 f"Log excerpt:\n{runtime.get('excerpt', '')}"
             )
+    proven_rows = [
+        f"{problem['id']}:\n{problem['proven_culprit']['diff']}"
+        for problem in grouped
+        if problem.get("proven_culprit")
+    ]
     sections = [
         "# Problems, triage, and culprit diffs\n" + "\n".join(evidence),
         "# Current failures\n" + "\n".join(failure_rows),
@@ -172,4 +177,6 @@ def build_context(root: Path, state: Path, limit: int, problem_id: str | None = 
         ),
         "# Failure-path directories\n" + "\n".join(directory_rows),
     ]
+    if proven_rows:
+        sections.insert(0, "# Proven culprit\n" + "\n".join(proven_rows))
     return "\n\n".join(sections)[:limit]

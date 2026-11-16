@@ -382,6 +382,20 @@ def create_mcp_server(root: Path, state_dir: Path, *, enable_gate: bool = False)
     if enable_gate:
 
         @server.tool()
+        def synapse_isolate(problem_id: str) -> dict[str, Any]:
+            """Replay a regression's changed hunks in an isolated work copy."""
+            from encomm_synapse.isolate import isolate
+            from encomm_synapse.llm.config import load_config, redact, secrets
+
+            try:
+                return isolate(target, state_dir, problem_id)
+            except (OSError, RuntimeError, ValueError) as exc:
+                try:
+                    return {"error": redact(str(exc), secrets(load_config()))}
+                except (OSError, ValueError):
+                    return {"error": "isolation could not complete"}
+
+        @server.tool()
         def synapse_untested() -> dict[str, Any]:
             """List changed functions and methods that no known test reaches."""
             from encomm_synapse.analysis import untested_changes

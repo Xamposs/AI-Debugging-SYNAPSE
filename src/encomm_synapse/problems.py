@@ -166,5 +166,12 @@ def problems(state: Path, root: Path | None = None) -> list[dict[str, Any]]:
                 "severity": 1.0 + math.log2(runtime["occurrences"]),
             }
         )
+    from encomm_synapse.isolate import latest_isolation
+
+    for problem in output:
+        if problem["kind"] == "regression" and problem["tests"]:
+            proof = latest_isolation(state, problem)
+            if proof is not None:
+                problem["proven_culprit"] = proof
     output.sort(key=lambda item: (-item["severity"], item["id"]))
     return output

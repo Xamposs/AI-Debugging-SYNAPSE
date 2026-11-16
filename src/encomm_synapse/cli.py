@@ -90,6 +90,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="do not watch the repository for changes",
     )
 
+    isolate_parser = commands.add_parser("isolate", help="replay a regression in a work copy")
+    isolate_parser.add_argument("path")
+    isolate_parser.add_argument("problem_id")
+    isolate_parser.add_argument("--state-dir", default=None)
+
     watch_parser = commands.add_parser("watch", help="index and stream node changes")
     watch_parser.add_argument("path", help="repository root to observe")
     watch_parser.add_argument("--state-dir", default=None, help="override the state directory")
@@ -312,6 +317,27 @@ def main(argv: list[str] | None = None) -> int:
             not args.no_watch,
         )
 
+    if args.command == "isolate":
+        from encomm_synapse.isolate import isolate
+        from encomm_synapse.llm.config import load_config as load_llm_config
+        from encomm_synapse.llm.config import redact, secrets
+        from encomm_synapse.runner.run import RunBusyError
+
+        root = _require_directory(args.path)
+        if root is None:
+            return 2
+        try:
+            result = isolate(root, _state_dir(root, args.state_dir), args.problem_id)
+        except (OSError, RuntimeError, ValueError, RunBusyError) as exc:
+            try:
+                message = redact(str(exc), secrets(load_llm_config()))
+            except (OSError, ValueError):
+                message = "isolation could not complete"
+            print(f"error: {message}", file=sys.stderr)
+            return 1
+        print(json.dumps(result, ensure_ascii=False))
+        return 0 if result["proven"] else 1
+
     if args.command == "watch":
         root = _require_directory(args.path)
         if root is None:
@@ -354,6 +380,10 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{problem['kind']}: {problem['root_node'] or problem['id']}")
                 for failure in problem["tests"]:
                     print(f"  {failure['test_id']}")
+                proven = problem.get("proven_culprit")
+                if proven:
+                    print("Proven culprit:")
+                    print(proven.get("diff", ""))
                 change = problem.get("culprit_change")
                 if change:
                     print(f"  changed: {change['id']} (event {change['seq']})")
