@@ -88,6 +88,11 @@ def _build_parser() -> argparse.ArgumentParser:
     check_parser.add_argument("--json", dest="as_json", action="store_true")
     check_parser.add_argument("--timeout", type=float, default=120.0, metavar="S")
 
+    run_parser = commands.add_parser("run", help="run an application and capture its output")
+    run_parser.add_argument("--state-dir", default=None, help="override the state directory")
+    run_parser.add_argument("path", help="repository root to observe")
+    run_parser.add_argument("application", nargs=argparse.REMAINDER, help="command after --")
+
     mcp_parser = commands.add_parser("mcp", help="serve this project to a coding agent over MCP")
     mcp_parser.add_argument("path", nargs="?", default=None, help="repository root to observe")
     mcp_parser.add_argument(
@@ -272,6 +277,21 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         return _watch(root, _state_dir(root, args.state_dir))
 
+    if args.command == "run":
+        from encomm_synapse.live.runtime import RuntimeService
+
+        root = _require_directory(args.path)
+        if root is None:
+            return 2
+        command = list(args.application)
+        if command and command[0] == "--":
+            command.pop(0)
+        try:
+            return RuntimeService(root, _state_dir(root, args.state_dir)).launch(command, echo=True)
+        except (OSError, RuntimeError, ValueError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+
     if args.command == "check":
         from encomm_synapse.check import check
 
@@ -285,6 +305,8 @@ def main(argv: list[str] | None = None) -> int:
             print(result["verdict"])
             if result.get("reason"):
                 print(result["reason"])
+            for runtime in result.get("runtime_errors", []):
+                print(f"runtime: {runtime['exception_type']}: {runtime['message']}")
             for problem in result.get("problems", []):
                 print(f"{problem['kind']}: {problem['root_node'] or problem['id']}")
                 for failure in problem["tests"]:

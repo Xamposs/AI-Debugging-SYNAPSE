@@ -25,7 +25,7 @@ from encomm_synapse.view.aggregate import ViewLevel, build_view
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 SNIPPET_LINES = 60
-SIGNAL_KINDS = frozenset({"calls", "references"})
+SIGNAL_KINDS = frozenset({"calls", "references", "http"})
 MAX_EVENTS = 500
 WS_POLL_S = 0.25
 
@@ -65,7 +65,12 @@ def create_app(
     """
 
     hosts = list(allowed_hosts) if allowed_hosts is not None else None
+    from encomm_synapse.checks.service import CheckService
+    from encomm_synapse.live.runtime import RuntimeService
+
     service = TestService(root, state_dir)
+    check_service = CheckService(root, state_dir, config_dir)
+    runtime_service = RuntimeService(root, state_dir, config_dir)
     diagnosis_service = DiagnosisService(root, state_dir, config_dir)
     service.on_finished = diagnosis_service.auto_after_tests
 
@@ -73,15 +78,21 @@ def create_app(
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         if live is not None:
             live.start()
+        check_service.schedule(0.0)
+        runtime_service.start()
         try:
             yield
         finally:
             service.stop()
+            check_service.stop()
+            runtime_service.stop()
             if live is not None:
                 live.stop()
 
     app = FastAPI(title="SYNAPSE", version=encomm_synapse.__version__, lifespan=lifespan)
     app.state.test_service = service
+    app.state.check_service = check_service
+    app.state.runtime_service = runtime_service
     app.state.diagnosis_service = diagnosis_service
     app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
     if hosts is not None:
@@ -89,6 +100,14 @@ def create_app(
 
     if live is not None:
         previous = live.on_changes
+        previous_pass = live.on_pass
+
+        def notify_checks() -> None:
+            if previous_pass is not None:
+                previous_pass()
+            check_service.schedule()
+
+        live.on_pass = notify_checks
 
         def notify_tests(changes: list[NodeChange]) -> None:
             if previous is not None:
@@ -138,6 +157,16 @@ def create_app(
             "summary": latest.payload if latest is not None else None,
         }
 
+    @app.get("/api/http")
+    def http_links() -> dict[str, Any]:
+        from encomm_synapse.graph.http_links import unmatched
+
+        with Store(db_path(state_dir)) as store:
+            return {
+                "edges": [_edge_object(edge) for edge in store.edges() if edge.kind == "http"],
+                "unmatched": unmatched(store),
+            }
+
     @app.get("/api/events")
     def events(after: int = 0) -> list[dict[str, Any]]:
         with Store(db_path(state_dir)) as store:
@@ -175,6 +204,41 @@ def create_app(
         from encomm_synapse.problems import problems
 
         return problems(state_dir, root)
+
+    @app.get("/api/diagnostics")
+    def diagnostic_list(path: str | None = None) -> list[dict[str, Any]]:
+        from encomm_synapse.checks.runner import current
+
+        return current(state_dir, path)
+
+    @app.get("/api/runtime")
+    def runtime_errors() -> list[dict[str, Any]]:
+        from encomm_synapse.live.runtime import errors
+
+        return errors(state_dir)
+
+    @app.get("/api/runtime/config")
+    def runtime_config() -> dict[str, Any]:
+        from encomm_synapse.live.runtime import load_config
+
+        return load_config(state_dir)
+
+    @app.put("/api/runtime/config")
+    def update_runtime_config(body: dict[str, Any]) -> dict[str, Any]:
+        from encomm_synapse.live.runtime import save_config
+
+        try:
+            return save_config(root, state_dir, body)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/runtime/start")
+    def start_runtime() -> dict[str, str]:
+        try:
+            runtime_service.launch_background()
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"status": "started"}
 
     @app.get("/api/runs")
     def runs(limit: int = 50) -> list[dict[str, Any]]:

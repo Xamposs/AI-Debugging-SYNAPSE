@@ -184,6 +184,7 @@ class TestService:
                 if trigger == "auto" and selection:
                     with self._lock:
                         self._pending_ids.update(selection)
+                        self._pending_after = True
                 self._append(
                     "test.run.busy",
                     {"run_id": run_id, "trigger": trigger, "reason": RUN_BUSY},
@@ -254,6 +255,11 @@ class TestService:
             with self._lock:
                 self._pending_ids.update(changed)
                 self._pending_after = self._thread is not None and self._thread.is_alive()
+                if not self._pending_after:
+                    timer = threading.Timer(AUTO_RUN_DELAY_S, self._auto_fire)
+                    timer.daemon = True
+                    self._timer = timer
+                    timer.start()
 
     def _append(self, event_type: str, payload: dict[str, Any]) -> None:
         with Store(db_path(self.state_dir)) as store:

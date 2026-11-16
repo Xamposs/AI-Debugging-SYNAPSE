@@ -153,7 +153,7 @@ def _run_worker(root: Path, state: Path, selection: list[str], deadline: float) 
     return value if isinstance(value, dict) else {"error": "test worker returned invalid output"}
 
 
-def check(
+def _check(
     root: Path, state: Path, since_seq: int | None = None, timeout: float = DEFAULT_TIMEOUT
 ) -> dict[str, Any]:
     """Settle the watcher, run affected tests and return a conservative verdict."""
@@ -176,6 +176,31 @@ def check(
                 "problems": [],
                 "since": since,
             }
+        from encomm_synapse.checks.runner import run as run_checks
+
+        while True:
+            try:
+                check_result = run_checks(
+                    root, state, timeout=max(0.0, deadline - time.monotonic())
+                )
+                break
+            except RunBusyError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("check timed out before static checks") from None
+                time.sleep(min(POLL_S, max(0.0, deadline - time.monotonic())))
+        static_problems = [
+            problem
+            for problem in problems(state, root)
+            if problem["kind"] == "static_error" and problem["diagnostic"]["first_seq"] > since
+        ]
+        incomplete = any(not info.get("complete") for info in check_result["checkers"].values())
+        if incomplete and not static_problems:
+            return {
+                "verdict": "unknown",
+                "reason": "static checks did not complete",
+                "problems": [],
+                "since": since,
+            }
         changed = sorted(
             {
                 str(change["id"])
@@ -187,6 +212,14 @@ def check(
         )
         selection = select_tests(state, changed)
         if not selection.test_ids:
+            if static_problems:
+                return {
+                    "verdict": "broken",
+                    "problems": static_problems,
+                    "since": since,
+                    "through": through,
+                    "selection": [],
+                }
             return {
                 "verdict": "unknown",
                 "reason": "no tests selected",
@@ -298,10 +331,11 @@ def check(
             for problem in problems(state, root)
             if any(test["test_id"] in bad for test in problem["tests"])
         ]
+        grouped.extend(static_problems)
         with Store(db_path(state)) as store:
             store.advance_check_seq(through)
         return {
-            "verdict": "broken" if bad else "clean",
+            "verdict": "broken" if bad or static_problems else "clean",
             "problems": grouped,
             "since": since,
             "through": through,
@@ -314,6 +348,25 @@ def check(
             "reason": "check could not settle or complete within the timeout",
             "problems": [],
         }
+
+
+def check(
+    root: Path, state: Path, since_seq: int | None = None, timeout: float = DEFAULT_TIMEOUT
+) -> dict[str, Any]:
+    """Run the bounded check and include runtime errors first observed since its cursor."""
+    from encomm_synapse.live.runtime import errors
+
+    try:
+        resolved_root, resolved_state = root.resolve(), state.resolve()
+        if resolved_state.is_relative_to(resolved_root):
+            return _check(root, state, since_seq, timeout)
+        with Store(db_path(resolved_state)) as store:
+            cursor = store.last_check_seq() if since_seq is None else since_seq
+        result = _check(root, state, since_seq, timeout)
+        result["runtime_errors"] = errors(resolved_state, cursor)
+        return result
+    except (OSError, sqlite3.Error, ValueError):
+        return _check(root, state, since_seq, timeout)
 
 
 def _worker() -> None:

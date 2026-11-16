@@ -73,6 +73,8 @@ const state = {
   },
   suspects: [],
   problems: [],
+  diagnostics: [],
+  runtimeErrors: [],
   runs: [],
   diagnosisNode: null,
   nodePaths: new Map(),
@@ -275,10 +277,29 @@ function draw(now) {
   ctx.scale(state.zoom, state.zoom);
   drawBands(view, geo);
   drawLinks(view, geo, now);
+  drawRuntimePaths(geo);
   drawFailurePath(view, geo, now);
   drawNodes(view, geo, now, failureTouched());
   drawLabels(view, geo);
   ctx.restore();
+}
+
+function drawRuntimePaths(geo) {
+  ctx.strokeStyle = "#e879f9";
+  ctx.lineWidth = 3 / state.zoom;
+  for (const error of state.runtimeErrors) {
+    const points = (error.nodes || []).map((id) => geo.geoms.get(memberForId(id))).filter(Boolean);
+    if (!points.length) continue;
+    ctx.beginPath();
+    ctx.moveTo(points[0].x, points[0].y);
+    for (const point of points.slice(1)) ctx.lineTo(point.x, point.y);
+    ctx.stroke();
+    for (const point of points) {
+      ctx.beginPath();
+      ctx.arc(point.x, point.y, point.r + 9, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+  }
 }
 
 function drawBands(view, geo) {
@@ -386,12 +407,13 @@ function drawLinks(view, geo, now) {
     } else {
       stroke = `rgba(${GOLD}, ${forward ? 0.55 : 0.22})`;
     }
+    if (link.http) stroke = "rgba(45, 212, 191, .85)";
     let alpha = 1;
     if (focus && !(focus.has(link.source) && focus.has(link.target))) alpha = 0.1;
     ctx.globalAlpha = alpha;
     ctx.strokeStyle = stroke;
     ctx.lineWidth = (0.6 + 3.2 * Math.sqrt(link.weight / maxWeight)) / state.zoom;
-    ctx.setLineDash(forward ? [] : [4 / state.zoom, 4 / state.zoom]);
+    ctx.setLineDash(link.http || !forward ? [4 / state.zoom, 4 / state.zoom] : []);
     ctx.beginPath();
     ctx.moveTo(from.x, from.y);
     ctx.bezierCurveTo(curve.c1x, curve.c1y, curve.c2x, curve.c2y, to.x, to.y);
@@ -472,6 +494,20 @@ function drawNodes(view, geo, now, touched) {
     ctx.beginPath();
     ctx.arc(geom.x, geom.y, geom.r + 3, 0, Math.PI * 2);
     ctx.stroke();
+    const diagnostics = state.diagnostics.filter((item) => memberForId(item.node_id) === node.id);
+    if (diagnostics.some((item) => item.severity === "error")) {
+      ctx.strokeStyle = "#fb923c";
+      ctx.lineWidth = 3 / state.zoom;
+      ctx.beginPath();
+      ctx.arc(geom.x, geom.y, geom.r + 11, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    if (diagnostics.some((item) => item.severity === "warning")) {
+      ctx.fillStyle = "#facc15";
+      ctx.beginPath();
+      ctx.arc(geom.x + geom.r, geom.y - geom.r, 4 / state.zoom, 0, Math.PI * 2);
+      ctx.fill();
+    }
     if (node.id === state.diagnosisNode) {
       ctx.strokeStyle = "#d8b4fe";
       ctx.lineWidth = 3 / state.zoom;
@@ -1169,6 +1205,8 @@ function renderFailures() {
     const panel = element("div", "problem-card");
     const badge = problem.test_suspect ? `${problem.kind} · test suspect` : problem.kind;
     panel.append(element("div", "problem-badge", `${badge.replace("_", " ")} · ${problem.tests.length} tests`));
+    if (problem.diagnostic) panel.append(element("div", "message", problem.diagnostic.message));
+    if (problem.runtime) panel.append(element("div", "message", `${problem.runtime.exception_type}: ${problem.runtime.message} · ${problem.occurrences} occurrences`));
     if (problem.root_node) {
       const focus = element("button", "problem-link", problem.root_node);
       focus.type = "button";
@@ -1262,6 +1300,48 @@ async function loadProblems() {
     renderTests();
   } catch (error) {
     console.error("problems request failed", error);
+  }
+}
+
+async function loadDiagnostics() {
+  try {
+    const response = await fetch("api/diagnostics");
+    if (!response.ok) return;
+    state.diagnostics = await response.json();
+    const body = document.getElementById("checks-body");
+    body.replaceChildren();
+    const groups = new Map();
+    for (const item of state.diagnostics) {
+      const key = item.node_id || item.path;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(item);
+    }
+    for (const [node, items] of groups) {
+      const group = element("div", "problem-card");
+      const button = element("button", "problem-link", node);
+      button.type = "button";
+      button.addEventListener("click", () => openSuspect(node));
+      group.append(button);
+      for (const item of items) {
+        group.append(element("div", "message", `${item.severity} · ${item.checker} · ${item.line}: ${item.message}`));
+      }
+      body.append(group);
+    }
+    setText("checks-count", state.diagnostics.length);
+    state.dirty = true;
+  } catch (error) {
+    console.error("diagnostics request failed", error);
+  }
+}
+
+async function loadRuntime() {
+  try {
+    const response = await fetch("api/runtime");
+    if (!response.ok) return;
+    state.runtimeErrors = await response.json();
+    state.dirty = true;
+  } catch (error) {
+    console.error("runtime request failed", error);
   }
 }
 
@@ -1430,6 +1510,16 @@ function memberForChange(change) {
 }
 
 function handleEvent(event) {
+  if (event.type === "runtime.error" || event.type === "runtime.error.repeat") {
+    loadRuntime();
+    loadProblems();
+    return;
+  }
+  if (event.type === "checks.finished") {
+    loadDiagnostics();
+    loadProblems();
+    return;
+  }
   if (event.type.startsWith("diagnosis.") && window.onDiagnosisEvent) {
     window.onDiagnosisEvent(event);
   }
@@ -1685,6 +1775,32 @@ document.getElementById("failures-toggle").addEventListener("click", () => {
   const collapsed = failuresBody.classList.toggle("collapsed");
   document.getElementById("failures-toggle").setAttribute("aria-expanded", String(!collapsed));
 });
+document.getElementById("checks-toggle").addEventListener("click", () => {
+  const body = document.getElementById("checks-body");
+  body.hidden = !body.hidden;
+  document.getElementById("checks-toggle").setAttribute("aria-expanded", String(!body.hidden));
+});
+
+document.getElementById("runtime-open").addEventListener("click", async () => {
+  const config = await (await fetch("api/runtime/config")).json();
+  document.getElementById("runtime-logs").value = (config.logs || []).join("\n");
+  document.getElementById("runtime-command").value = JSON.stringify(config.command || []);
+  document.getElementById("runtime-dialog").showModal();
+});
+document.getElementById("runtime-close").addEventListener("click", () => document.getElementById("runtime-dialog").close());
+document.getElementById("runtime-save").addEventListener("click", async () => {
+  const status = document.getElementById("runtime-status");
+  try {
+    const command = JSON.parse(document.getElementById("runtime-command").value || "[]");
+    const logs = document.getElementById("runtime-logs").value.split("\n").map((line) => line.trim()).filter(Boolean);
+    const response = await fetch("api/runtime/config", {method: "PUT", headers: {"Content-Type": "application/json"}, body: JSON.stringify({logs, command})});
+    status.textContent = response.ok ? "Saved." : "Could not save runtime settings.";
+  } catch (_error) { status.textContent = "Command must be a JSON argument array."; }
+});
+document.getElementById("runtime-start").addEventListener("click", async () => {
+  const response = await fetch("api/runtime/start", {method: "POST"});
+  document.getElementById("runtime-status").textContent = response.ok ? "Command started." : "Could not start command; save settings first.";
+});
 
 document.getElementById("suspects-toggle").addEventListener("click", () => {
   const collapsed = suspectsBody.classList.toggle("collapsed");
@@ -1750,7 +1866,15 @@ async function init() {
   connect();
   await loadFeed();
   await loadTests();
+  await loadDiagnostics();
+  await loadRuntime();
   await loadRuns();
+  window.setInterval(() => {
+    if (state.runtimeErrors.length) {
+      loadRuntime();
+      loadProblems();
+    }
+  }, 5000);
 }
 
 init();

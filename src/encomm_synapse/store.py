@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import json
 import sqlite3
 from collections.abc import Iterable, Mapping, Sequence
@@ -121,6 +120,34 @@ CREATE TABLE IF NOT EXISTS test_history (
     rerun INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS test_history_test ON test_history(test_id, id);
+
+CREATE TABLE IF NOT EXISTS diagnostics (
+    run_seq INTEGER NOT NULL,
+    checker TEXT NOT NULL,
+    path TEXT NOT NULL,
+    line INTEGER NOT NULL,
+    col INTEGER,
+    severity TEXT NOT NULL,
+    code TEXT,
+    message TEXT NOT NULL,
+    node_id TEXT
+);
+CREATE INDEX IF NOT EXISTS diagnostics_checker ON diagnostics(checker, run_seq);
+
+CREATE TABLE IF NOT EXISTS http_facts (
+    path TEXT PRIMARY KEY,
+    payload TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS runtime_errors (
+    signature TEXT PRIMARY KEY,
+    first_seq INTEGER NOT NULL,
+    first_seen TEXT NOT NULL,
+    last_seen TEXT NOT NULL,
+    last_event_at TEXT NOT NULL,
+    occurrences INTEGER NOT NULL,
+    payload TEXT NOT NULL
+);
 """
 
 
@@ -169,9 +196,26 @@ class Store:
         self.db.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(self.db)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        self._prepare_schema(conn)
-        conn.commit()
+        try:
+            row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+        except sqlite3.OperationalError:
+            row = None
+        if row is None or row["value"] != SCHEMA_VERSION:
+            # Schema creation and its version marker must be serialized across processes.
+            lock = sqlite3.connect(self.db.with_name(self.db.name + ".schema-lock"), timeout=30)
+            try:
+                lock.execute("BEGIN IMMEDIATE")
+                if conn.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
+                    conn.execute("PRAGMA journal_mode=WAL")
+                self._prepare_schema(conn)
+                conn.commit()
+            finally:
+                lock.close()
+        else:
+            if conn.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
+                conn.execute("PRAGMA journal_mode=WAL")
+            self._prepare_schema(conn)
+            conn.commit()
         self._conn = conn
         return self
 
@@ -190,14 +234,13 @@ class Store:
                 "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
             ).fetchall()
             for table in tables:
-                conn.execute(f'DROP TABLE IF EXISTS "{table["name"]}"')
+                if table["name"] != "events":
+                    conn.execute(f'DROP TABLE IF EXISTS "{table["name"]}"')
             conn.executescript(SCHEMA)
             conn.execute(
                 "INSERT INTO meta (key, value) VALUES ('schema_version', ?)",
                 (SCHEMA_VERSION,),
             )
-            with contextlib.suppress(sqlite3.OperationalError):
-                conn.execute("DELETE FROM sqlite_sequence WHERE name = 'events'")
         else:
             conn.executescript(SCHEMA)
 

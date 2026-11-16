@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import math
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
@@ -15,7 +15,7 @@ from encomm_synapse.store import Store
 
 SelectionSource = Literal["coverage", "static", "mixed", "none"]
 FAILING_STATUSES = frozenset({"failed", "error"})
-SIGNAL_KINDS = frozenset({"calls", "references"})
+SIGNAL_KINDS = frozenset({"calls", "references", "http"})
 MAX_STATIC_STEPS = 6
 SCORE_DIGITS = 6
 
@@ -139,6 +139,32 @@ def _static_selection(changed: set[str], tests: set[str], callers: dict[str, set
     return selected
 
 
+def _http_selection(changed: set[str], tests: set[str], edges: list[Edge]) -> set[str]:
+    """Find tests reaching a changed node through at least one HTTP edge."""
+    if not any(edge.kind == "http" for edge in edges):
+        return set()
+    incoming: dict[str, list[Edge]] = defaultdict(list)
+    for edge in edges:
+        if edge.kind in SIGNAL_KINDS:
+            incoming[edge.dst].append(edge)
+    frontier = {(node, False) for node in changed}
+    seen = set(frontier)
+    selected: set[str] = set()
+    for _ in range(MAX_STATIC_STEPS):
+        following: set[tuple[str, bool]] = set()
+        for node, crossed in frontier:
+            for edge in incoming[node]:
+                candidate = (edge.src, crossed or edge.kind == "http")
+                if candidate in seen:
+                    continue
+                following.add(candidate)
+                if candidate[1] and candidate[0] in tests:
+                    selected.add(candidate[0])
+        seen.update(following)
+        frontier = following
+    return selected
+
+
 def select_tests(state_dir: Path, changed: list[str]) -> Selection:
     """Return the tests affected by ``changed`` node ids."""
     with Store(db_path(state_dir)) as store:
@@ -166,6 +192,7 @@ def select_tests(state_dir: Path, changed: list[str]) -> Selection:
         else:
             static_targets.add(node_id)
     by_static |= _static_selection(static_targets, tests, callers)
+    by_static |= _http_selection(changed_set - tests, tests, edges)
 
     if by_coverage and by_static:
         source: SelectionSource = "mixed"
@@ -237,6 +264,33 @@ def failure_proximities(failures: list[dict[str, Any]]) -> dict[str, float]:
     return proximity
 
 
+def _http_proximities(proximity: dict[str, float], edges: list[Edge]) -> dict[str, float]:
+    """Extend failure proximity backward across HTTP and ordinary call edges."""
+    if not proximity or not any(edge.kind == "http" for edge in edges):
+        return proximity
+    incoming: dict[str, list[Edge]] = defaultdict(list)
+    for edge in edges:
+        if edge.kind in {"calls", "http"}:
+            incoming[edge.dst].append(edge)
+    pending = deque((node, 1 / value, 0, False) for node, value in proximity.items() if value > 0)
+    seen: dict[tuple[str, bool], float] = {}
+    while pending:
+        node, distance, steps, crossed = pending.popleft()
+        key = (node, crossed)
+        if distance >= seen.get(key, float("inf")):
+            continue
+        seen[key] = distance
+        score = round(1 / distance, SCORE_DIGITS)
+        if crossed:
+            proximity[node] = max(score, proximity.get(node, 0.0))
+        if steps < MAX_STATIC_STEPS:
+            pending.extend(
+                (edge.src, distance + 1, steps + 1, crossed or edge.kind == "http")
+                for edge in incoming[node]
+            )
+    return proximity
+
+
 def combined_key(score: float, proximity: float) -> tuple[float, float]:
     """Return the shared, ascending-quality key for display and benchmark ranks."""
     return score, proximity
@@ -246,10 +300,13 @@ def suspects(state_dir: Path, limit: int = 20) -> list[Suspect]:
     """Rank non-test, non-file nodes by Ochiai, then current failure proximity."""
     with Store(db_path(state_dir)) as store:
         nodes = {node.id: node for node in store.nodes()}
+        edges = store.edges()
         coverage = store.coverage_by_node()
         statuses = store.test_statuses()
 
-    proximity = failure_proximities(current_test_state(state_dir).failures)
+    proximity = _http_proximities(
+        failure_proximities(current_test_state(state_dir).failures), edges
+    )
 
     if not coverage:
         path_ranked = [

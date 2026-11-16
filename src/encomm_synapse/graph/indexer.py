@@ -428,6 +428,9 @@ class Indexer:
                     imports,
                 )
             resolve_references(store)
+            from encomm_synapse.graph.http_links import rebuild
+
+            rebuild(self.root, store, set(paths))
 
     def index_with_changes(self) -> tuple[IndexSummary, list[NodeChange]]:
         """Index ``root`` and return the summary plus node-level changes."""
@@ -558,6 +561,9 @@ class Indexer:
                 )
 
             unresolved_refs, builtin_refs, external_refs = resolve_references(store)
+            from encomm_synapse.graph.http_links import rebuild
+
+            rebuild(self.root, store, changed)
             summary = IndexSummary(
                 files=store.count_files(),
                 nodes=store.count_nodes(),

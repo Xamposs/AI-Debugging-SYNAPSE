@@ -22,7 +22,7 @@ from encomm_synapse.runner.run import RUN_BUSY, RunBusyError, TestRunner
 from encomm_synapse.store import Store
 
 MAX_SNIPPET_LINES = 120
-SIGNAL_KINDS = frozenset({"calls", "references"})
+SIGNAL_KINDS = frozenset({"calls", "references", "http"})
 
 INSTRUCTIONS = """\
 SYNAPSE observes one repository and knows what is failing right now, where the failure
@@ -380,6 +380,20 @@ def create_mcp_server(root: Path, state_dir: Path, *, enable_gate: bool = False)
         server.tool()(synapse_diagnosis)
 
     if enable_gate:
+
+        @server.tool()
+        def synapse_runtime_errors() -> dict[str, Any]:
+            """List grouped runtime errors and their mapped stack frames."""
+            from encomm_synapse.live.runtime import errors
+
+            return {"errors": errors(state_dir)}
+
+        @server.tool()
+        def synapse_diagnostics(path: str | None = None) -> dict[str, Any]:
+            """List current static diagnostics, optionally filtered by relative file path."""
+            from encomm_synapse.checks.runner import current
+
+            return {"diagnostics": current(state_dir, path)}
 
         @server.tool()
         def synapse_check(since_seq: int | None = None) -> dict[str, Any]:

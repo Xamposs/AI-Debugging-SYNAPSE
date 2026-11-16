@@ -91,7 +91,7 @@ def environment_failure(text: str, files: set[str], names: set[str], root: Path 
 def _distances(test_id: str, edges: list[Any]) -> dict[str, int]:
     outgoing: dict[str, set[str]] = defaultdict(set)
     for edge in edges:
-        if edge.kind == "calls":
+        if edge.kind in {"calls", "http"}:
             outgoing[edge.src].add(edge.dst)
     distances = {test_id: 0}
     pending = deque([test_id])

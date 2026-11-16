@@ -232,6 +232,7 @@ def diagnose(
     directory = state / "diagnosis" / identifier
     directory.mkdir(parents=True, exist_ok=False)
     hidden = secrets(config)
+    runtime_root: str | None = None
     if problem_id is None:
         failure_ids = sorted(str(item["test_id"]) for item in current_test_state(state).failures)
     else:
@@ -243,6 +244,8 @@ def diagnose(
         if selected_problem is None:
             raise ValueError("unknown problem")
         failure_ids = sorted(str(item["test_id"]) for item in selected_problem["tests"])
+        if selected_problem["kind"] == "runtime":
+            runtime_root = selected_problem.get("root_node")
     context = redact(build_context(root, state, config.max_context_chars, problem_id), hidden)[
         : config.max_context_chars
     ]
@@ -313,6 +316,7 @@ def diagnose(
                     keep_work=keep_work,
                     secret_values=tuple(hidden),
                     failure_ids=set(failure_ids) if problem_id is not None else None,
+                    runtime_root=runtime_root,
                     **({"edits": record["edits"]} if record.get("edits") is not None else {}),
                 )
             record["patch"] = ""

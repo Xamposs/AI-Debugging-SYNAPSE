@@ -74,9 +74,15 @@ def build_context(root: Path, state: Path, limit: int, problem_id: str | None = 
     mix = Counter(node.lang for node in nodes if node.kind == "file")
     adapters = [adapter.name for adapter in detect_adapters(root, load_config(state))]
     node_ids: set[str] = {item.node_id for item in ranked}
+    for problem in grouped:
+        runtime = problem.get("runtime") or {}
+        node_ids.update(item for item in runtime.get("nodes", []) if isinstance(item, str))
     path_rows: list[str] = []
     path_files: set[str] = set()
     path_nodes: set[str] = set()
+    for problem in grouped:
+        runtime = problem.get("runtime") or {}
+        path_nodes.update(item for item in runtime.get("nodes", []) if isinstance(item, str))
     for failure in failures:
         row: list[str] = []
         for node_id in failure.get("failure_path", []):
@@ -102,7 +108,9 @@ def build_context(root: Path, state: Path, limit: int, problem_id: str | None = 
     reachable = set(path_nodes)
     frontier = set(path_nodes)
     for _ in range(2):
-        following = {edge.dst for edge in edges if edge.kind == "calls" and edge.src in frontier}
+        following = {
+            edge.dst for edge in edges if edge.kind in {"calls", "http"} and edge.src in frontier
+        }
         frontier = following - reachable
         reachable.update(frontier)
     other_ids = reachable | {candidate.node_id for candidate in candidates}
@@ -140,6 +148,12 @@ def build_context(root: Path, state: Path, limit: int, problem_id: str | None = 
             f"tests={', '.join(str(test['test_id']) for test in problem['tests'])}\n"
             f"Culprit {change.get('id', 'unknown')}:\n{change.get('diff', '')}"
         )
+        runtime = problem.get("runtime")
+        if runtime:
+            evidence.append(
+                f"Runtime trace:\n{runtime.get('trace', '')}\n"
+                f"Log excerpt:\n{runtime.get('excerpt', '')}"
+            )
     sections = [
         "# Problems, triage, and culprit diffs\n" + "\n".join(evidence),
         "# Current failures\n" + "\n".join(failure_rows),

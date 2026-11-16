@@ -7,7 +7,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 NodeKind = Literal["file", "class", "function", "method", "interface", "module", "type"]
-EdgeKind = Literal["contains", "calls", "references"]
+EdgeKind = Literal["contains", "calls", "references", "http"]
 
 
 class Node(BaseModel):

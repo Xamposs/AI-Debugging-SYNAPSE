@@ -111,6 +111,16 @@ def inspect(root: Path, state: Path, *, online: bool = False) -> dict[str, Any]:
         "mcp": _mcp_registration(root),
         "state": {"path": str(state.resolve()), "size_bytes": size, "status": "ok"},
     }
+    from encomm_synapse.checks.runner import detect
+
+    result["checkers"] = [
+        {
+            "name": checker.name,
+            "status": "ok" if checker.available else "missing",
+            "missing_tool": None if checker.available else checker.tool,
+        }
+        for checker in detect(root, state)
+    ]
 
     def clean(value: Any) -> Any:
         if isinstance(value, str):

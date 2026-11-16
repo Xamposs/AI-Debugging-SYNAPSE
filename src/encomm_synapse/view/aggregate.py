@@ -13,7 +13,7 @@ from encomm_synapse.view.layout import layered_layout
 
 ViewLevel = Literal["packages", "files", "symbols"]
 LEVELS: tuple[str, ...] = ("packages", "files", "symbols")
-SIGNAL_KINDS = frozenset({"calls", "references"})
+SIGNAL_KINDS = frozenset({"calls", "references", "http"})
 EVENT_LOOKBACK = 2000
 ROOT_LABEL = "(root)"
 
@@ -111,12 +111,14 @@ def _count_links(
         if source is not None and target is not None:
             if source == target:
                 continue
-            bucket = counts.setdefault((source, target), [0, 0, 0])
+            bucket = counts.setdefault((source, target), [0, 0, 0, 0])
             bucket[0] += 1
             if edge.kind == "calls":
                 bucket[1] += 1
-            else:
+            elif edge.kind == "references":
                 bucket[2] += 1
+            else:
+                bucket[3] += 1
         elif source is not None:
             external_out[source] = external_out.get(source, 0) + 1
         elif target is not None:
@@ -203,6 +205,7 @@ def _compute(
             "weight": values[0],
             "calls": values[1],
             "references": values[2],
+            "http": values[3],
         }
         for (source, target), values in counts.items()
     ]

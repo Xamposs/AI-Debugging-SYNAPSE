@@ -22,8 +22,10 @@ from pydantic import BaseModel, ValidationError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 import encomm_synapse
+from encomm_synapse.checks.service import CheckService
 from encomm_synapse.graph.indexer import Indexer
 from encomm_synapse.live import LiveIndexer
+from encomm_synapse.live.runtime import RuntimeService
 from encomm_synapse.llm.client import LlmError, complete
 from encomm_synapse.llm.config import load_config as load_llm_config
 from encomm_synapse.llm.config import merge_masks, public_config
@@ -99,6 +101,8 @@ def create_hub_app(
     registry = ProjectRegistry(config_dir)
     runtimes: dict[str, _Runtime] = {}
     services: dict[str, TestService] = {}
+    check_services: dict[str, CheckService] = {}
+    runtime_services: dict[str, RuntimeService] = {}
     mounted: set[str] = set()
     threads: list[threading.Thread] = []
     lock = threading.Lock()
@@ -111,6 +115,8 @@ def create_hub_app(
         )
         app.mount(f"/p/{project.id}", project_app)
         services[project.id] = project_app.state.test_service
+        check_services[project.id] = project_app.state.check_service
+        runtime_services[project.id] = project_app.state.runtime_service
         mounted.add(project.id)
 
     def _runtime_for(project: Project) -> _Runtime:
@@ -132,6 +138,9 @@ def create_hub_app(
                 live.on_changes = lambda changes, service=service: service.notify_change(
                     [change.id for change in changes if change.change in ("added", "modified")]
                 )
+            check_service = check_services.get(runtime.project.id)
+            if check_service is not None:
+                live.on_pass = check_service.schedule
             runtime.live = live
             live.start()
 
@@ -156,6 +165,12 @@ def create_hub_app(
                 return
             runtime.status = "ready"
         _start_watcher(runtime)
+        check_service = check_services.get(project_id)
+        if check_service is not None:
+            check_service.schedule(0.0)
+        runtime_service = runtime_services.get(project_id)
+        if runtime_service is not None:
+            runtime_service.start()
 
     def _launch(project: Project) -> None:
         thread = threading.Thread(
@@ -187,6 +202,10 @@ def create_hub_app(
             live, runtime.live = runtime.live, None
             if live is not None:
                 live.stop()
+        for check_service in check_services.values():
+            check_service.stop()
+        for runtime_service in runtime_services.values():
+            runtime_service.stop()
         for thread in running:
             thread.join(timeout=5)
 
@@ -383,6 +402,12 @@ def create_hub_app(
         service = services.pop(project_id, None)
         if service is not None:
             service.stop()
+        check_service = check_services.pop(project_id, None)
+        if check_service is not None:
+            check_service.stop()
+        runtime_service = runtime_services.pop(project_id, None)
+        if runtime_service is not None:
+            runtime_service.stop()
         return {"id": project_id, "removed": True}
 
     @app.get("/api/fs/roots")

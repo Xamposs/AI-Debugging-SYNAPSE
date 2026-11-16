@@ -134,6 +134,7 @@ def _verify_patch(
     secret_values: tuple[str, ...] = (),
     edits: list[dict[str, str]] | None = None,
     failure_ids: set[str] | None = None,
+    runtime_root: str | None = None,
     timings: dict[str, int],
 ) -> dict[str, Any]:
     """Return a verdict backed by selected tests, never applying a patch to the target."""
@@ -245,8 +246,12 @@ def _verify_patch(
         changed = [node.id for node in nodes if node.path in paths and node.kind != "file"]
         all_failing = {str(item["test_id"]) for item in current_test_state(state).failures}
         failing = all_failing if failure_ids is None else all_failing & failure_ids
-        selected = sorted(failing | set(select_tests(state, changed).test_ids))
-        if not failing or not selected:
+        if runtime_root is not None:
+            selected = select_tests(state, [runtime_root]).test_ids
+            failing = all_failing & set(selected)
+        else:
+            selected = sorted(failing | set(select_tests(state, changed).test_ids))
+        if not selected or (not failing and runtime_root is None):
             return {
                 "verdict": "unverified",
                 "output": "no previously failing tests are known",
@@ -308,6 +313,8 @@ def _verify_patch(
         fixed = {test_id for test_id in failing if after.get(test_id) == "passed"}
         if regressions:
             verdict = "regressed"
+        elif runtime_root is not None and not failing:
+            verdict = "unverified"
         elif fixed == failing and not (bad - all_failing):
             verdict = "fixed"
         elif fixed:
@@ -355,6 +362,7 @@ def verify_patch(
     secret_values: tuple[str, ...] = (),
     edits: list[dict[str, str]] | None = None,
     failure_ids: set[str] | None = None,
+    runtime_root: str | None = None,
 ) -> dict[str, Any]:
     """Return a verdict and timings for a patch tested only in a work copy."""
     timings = {"copy_ms": 0, "index_ms": 0, "tests_ms": 0}
@@ -371,6 +379,7 @@ def verify_patch(
             secret_values=secret_values,
             edits=edits,
             failure_ids=failure_ids,
+            runtime_root=runtime_root,
             timings=timings,
         )
     except (OSError, sqlite3.Error, subprocess.SubprocessError, ValueError) as exc:

@@ -177,6 +177,9 @@ Python 3.12 with `uv`, `src/` layout, pydantic v2, FastAPI, SQLite (stdlib `sqli
 | S10 | Combined suspect ranking, covered-only benchmark sampling |
 | P2A | Test runners for jest, Maven, Gradle, Go, Cargo, CMake/CTest, RSpec, .NET; shadow copies |
 | P2B | LLM providers, diagnosis, two-model consensus with test-verified patches and an arbiter |
+| P3/P3B | Exact-text edits, tolerant patch application with hunk search, canonical patches, persistent work copies, `bench --diagnose`, provider presets, local model discovery, `doctor` |
+| P4 | Change snapshots and diffs, failure triage, culprit changes, problems, timeline, `synapse check` agent gate |
+| P5 | Static checkers, cross-language HTTP edges, runtime errors from logs and `synapse run` |
 
 ## Consequences
 

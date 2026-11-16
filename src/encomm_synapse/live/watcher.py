@@ -54,6 +54,7 @@ class LiveIndexer:
         self.state_dir = state_dir
         self.debounce_s = debounce_s
         self.on_changes = on_changes
+        self.on_pass: Callable[[], None] | None = None
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._pass_lock = threading.Lock()
@@ -113,6 +114,8 @@ class LiveIndexer:
 
                 indexer.on_indexed = append
                 _summary, changes = indexer.index_with_changes()
+                if self.on_pass is not None:
+                    self.on_pass()
                 if not changes or indexer.was_cold:
                     return changes
                 if self.on_changes is not None:

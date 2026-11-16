@@ -17,6 +17,7 @@
         <button class="btn" id="test-run" type="button">Run tests</button>
         <button class="btn" id="test-map" type="button">Map tests</button>
         <button class="btn" id="diagnose-open" type="button">Diagnose</button>
+        <button class="btn" id="runtime-open" type="button">Runtime settings</button>
         <button class="auto" id="test-auto" type="button" aria-pressed="false">auto</button>
         <span class="coverage" id="coverage">coverage 0 tests</span>
       </div>
@@ -65,6 +66,7 @@
         <div class="legend">
           <i class="swatch dashed gold"></i><span>references</span><em id="legend-references">0</em>
         </div>
+        <div class="legend"><i class="swatch dashed" style="color: #2dd4bf"></i><span>crosses languages / HTTP</span></div>
         <div class="legend">
           <i class="swatch solid blue"></i><span>signal: changed just now</span
           ><em id="legend-signal">0</em>
@@ -99,6 +101,9 @@
         <div class="legend">
           <i class="swatch-dot" style="color: #60a5fa"></i><span>recently changed</span>
         </div>
+        <div class="legend"><i class="swatch-dot" style="color: #fb923c"></i><span>static error</span></div>
+        <div class="legend"><i class="swatch-dot" style="color: #facc15"></i><span>static warning</span></div>
+        <div class="legend"><i class="swatch solid" style="color: #e879f9"></i><span>runtime error</span></div>
       </aside>
 
       <section class="feed" id="feed">
@@ -124,6 +129,11 @@
 
       <aside class="panel detail hidden" id="detail" aria-live="polite"></aside>
 
+      <section class="checks" id="checks">
+        <button type="button" class="feed-head" id="checks-toggle" aria-expanded="false">CHECKS <span id="checks-count">0</span></button>
+        <div class="checks-body" id="checks-body" hidden></div>
+      </section>
+
       <div class="card hidden" id="card"></div>
 
       <div class="controls">
@@ -141,6 +151,16 @@
         <details><summary>Rules sent to models</summary><pre id="diagnosis-rules"></pre></details>
         <div id="diagnosis-events" aria-live="polite"></div>
         <div id="diagnosis-result"></div>
+      </div>
+    </dialog>
+
+    <dialog id="runtime-dialog" class="diagnosis-dialog">
+      <div class="dialog-head"><span>RUNTIME SETTINGS</span><button id="runtime-close" type="button">×</button></div>
+      <div class="dialog-body llm-fields">
+        <label>Log files, one path per line<textarea id="runtime-logs" rows="4"></textarea></label>
+        <label>Application command as a JSON argument array<textarea id="runtime-command" rows="3" placeholder='["python", "app.py"]'></textarea></label>
+        <div><button class="btn primary" id="runtime-save" type="button">Save</button> <button class="btn" id="runtime-start" type="button">Start command</button></div>
+        <p id="runtime-status" aria-live="polite"></p>
       </div>
     </dialog>
 
