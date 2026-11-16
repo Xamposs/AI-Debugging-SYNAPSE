@@ -34,6 +34,7 @@ from encomm_synapse.llm.discovery import local_models, models
 from encomm_synapse.paths import db_path
 from encomm_synapse.projects import Project, ProjectRegistry
 from encomm_synapse.server.app import WEB_DIR, create_app
+from encomm_synapse.server.hub_events import install_hub_events
 from encomm_synapse.server.security import UNSAFE_METHODS, origin_refused
 from encomm_synapse.server.tests import TestService
 from encomm_synapse.store import Store
@@ -95,6 +96,8 @@ def create_hub_app(
     *,
     watch: bool = True,
     allowed_hosts: list[str] | None = None,
+    instance_token: str | None = None,
+    request_shutdown: Callable[[], None] | None = None,
 ) -> FastAPI:
     """Build the projects hub; ``config_dir`` holds ``projects.json`` and the states."""
     hosts = list(allowed_hosts) if allowed_hosts is not None else list(DEFAULT_HOSTS)
@@ -229,8 +232,15 @@ def create_hub_app(
     async def reject_foreign_origin(
         request: Request, call_next: Callable[[Request], Awaitable[Response]]
     ) -> Response:
-        if request.method in UNSAFE_METHODS or request.url.path.startswith(
-            ("/api/llm/local", "/api/llm/models/")
+        if (
+            request.method in UNSAFE_METHODS
+            or request.url.path.startswith(
+                ("/api/llm/local", "/api/llm/models/", "/api/hub/notifications")
+            )
+            or (
+                request.url.path.startswith("/api/projects/")
+                and request.url.path.endswith("/setup")
+            )
         ):
             origin = request.headers.get("origin")
             host = request.headers.get("host")
@@ -239,6 +249,37 @@ def create_hub_app(
             ):
                 return JSONResponse({"detail": "origin not allowed"}, status_code=403)
         return await call_next(request)
+
+    install_hub_events(app, config_dir, registry, hosts)
+
+    @app.get("/api/instance")
+    def instance(request: Request) -> dict[str, object]:
+        import secrets
+
+        if (
+            instance_token is None
+            or not secrets.compare_digest(
+                request.headers.get("x-synapse-token", ""), instance_token
+            )
+            or origin_refused(request.headers.get("origin"), request.headers.get("host"), hosts)
+        ):
+            raise HTTPException(status_code=403, detail="forbidden")
+        return {"app": "synapse", "version": encomm_synapse.__version__, "pid": os.getpid()}
+
+    @app.post("/api/shutdown")
+    def shutdown(request: Request) -> dict[str, bool]:
+        import secrets
+
+        token_ok = instance_token is not None and secrets.compare_digest(
+            request.headers.get("x-synapse-token", ""), instance_token
+        )
+        origin = request.headers.get("origin")
+        if request_shutdown is None or not (
+            token_ok or (origin and not origin_refused(origin, request.headers.get("host"), hosts))
+        ):
+            raise HTTPException(status_code=403, detail="forbidden")
+        request_shutdown()
+        return {"stopping": True}
 
     @app.get("/")
     def hub_page() -> FileResponse:
@@ -376,6 +417,21 @@ def create_hub_app(
         if not indexing:
             _launch(project)
         return JSONResponse({"id": project.id, "status": "indexing"}, status_code=202)
+
+    @app.get("/api/projects/{project_id}/setup")
+    def project_setup(project_id: str) -> dict[str, Any]:
+        from encomm_synapse.doctor import _mcp_registration
+
+        project = registry.get(project_id)
+        if project is None:
+            raise HTTPException(status_code=404, detail="unknown project")
+        return {
+            "mcp": _mcp_registration(Path(project.path)),
+            "instructions": (
+                "Before you finish a task, call `synapse_check`. If it reports `broken`, "
+                "fix the regressions it lists (or explain why the test is wrong) and call it again."
+            ),
+        }
 
     @app.get("/api/projects/{project_id}/status")
     def project_status(project_id: str) -> dict[str, Any]:

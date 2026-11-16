@@ -53,6 +53,21 @@ def _build_parser() -> argparse.ArgumentParser:
         help="do not open a browser window",
     )
 
+    app_parser = commands.add_parser("app", help="start or open the background application")
+    app_parser.add_argument("--port", type=int, default=8765)
+    app_parser.add_argument("--no-window", action="store_true")
+    app_parser.add_argument("--browser", choices=("default", "edge", "chrome"), default="default")
+    server_parser = commands.add_parser("_app-server", help=argparse.SUPPRESS)
+    server_parser.add_argument("--port", type=int, default=8765)
+    commands.add_parser("stop", help="stop the background hub")
+    commands.add_parser("status", help="show background hub status")
+
+    shortcut_parser = commands.add_parser("shortcut", help="manage desktop shortcuts")
+    shortcut_commands = shortcut_parser.add_subparsers(dest="shortcut_command", required=True)
+    shortcut_install = shortcut_commands.add_parser("install")
+    shortcut_install.add_argument("--autostart", action="store_true")
+    shortcut_commands.add_parser("remove")
+
     add_parser = commands.add_parser("add", help="register a project without serving")
     add_parser.add_argument("path", help="repository root to register")
 
@@ -225,10 +240,13 @@ def _registered_root(project_id: str) -> Path | None:
 
 
 def _hub(port: int, open_browser: bool) -> int:
-    app = create_hub_app(paths.default_config_dir())
+    app = create_hub_app(
+        paths.default_config_dir(), request_shutdown=lambda: setattr(server, "should_exit", True)
+    )
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port))
     if open_browser:
         webbrowser.open(f"http://127.0.0.1:{port}/")
-    uvicorn.run(app, host="127.0.0.1", port=port)
+    server.run()
     return 0
 
 
@@ -249,6 +267,26 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command is None:
         return _hub(8765, True)
+
+    if args.command in ("app", "_app-server", "stop", "status"):
+        from encomm_synapse import app_launcher
+
+        if args.command == "app":
+            return app_launcher.launch(args.port, args.no_window, args.browser)
+        if args.command == "_app-server":
+            return app_launcher.serve(args.port)
+        if args.command == "stop":
+            return app_launcher.stop()
+        return app_launcher.status()
+
+    if args.command == "shortcut":
+        from encomm_synapse import shortcut
+
+        return (
+            shortcut.install(args.autostart)
+            if args.shortcut_command == "install"
+            else shortcut.remove()
+        )
 
     if args.command == "hub":
         return _hub(args.port, not args.no_browser)

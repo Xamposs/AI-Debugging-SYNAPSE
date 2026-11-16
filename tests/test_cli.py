@@ -106,15 +106,24 @@ def test_hub_builds_the_app_without_serving(
 
     def fake_hub(config_dir: Path, **kwargs: object) -> object:
         seen["config"] = config_dir
+        seen["shutdown"] = kwargs["request_shutdown"]
         return sentinel
 
-    def fake_run(app: object, host: str, port: int) -> None:
-        seen["app"] = app
-        seen["host"] = host
-        seen["port"] = port
+    class FakeServer:
+        def __init__(self, config: uvicorn.Config) -> None:
+            seen["app"] = config.app
+            seen["host"] = config.host
+            seen["port"] = config.port
+            self.should_exit = False
+
+        def run(self) -> None:
+            callback = seen["shutdown"]
+            assert callable(callback)
+            callback()
+            assert self.should_exit
 
     monkeypatch.setattr(cli, "create_hub_app", fake_hub)
-    monkeypatch.setattr(uvicorn, "run", fake_run)
+    monkeypatch.setattr(uvicorn, "Server", FakeServer)
     monkeypatch.setattr(paths, "default_config_dir", lambda: tmp_path / "config")
     monkeypatch.setattr(webbrowser, "open", lambda url: opened.append(url))
 

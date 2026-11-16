@@ -11,6 +11,8 @@ const state = {
   pending: null,
   pollTimer: null,
   refreshTimer: null,
+  setupVisible: null,
+  setupProjectId: null,
 };
 
 const grid = document.getElementById("projects");
@@ -132,6 +134,10 @@ function addCard() {
 function renderProjects() {
   grid.replaceChildren();
   document.getElementById("hub-count").textContent = `${state.projects.length} projects`;
+  if (state.setupVisible === null) state.setupVisible = state.projects.length === 0;
+  document.getElementById("setup-panel").hidden = !state.setupVisible;
+  if (state.setupVisible) renderSetup();
+  if (state.projects.length === 0 && state.setupVisible) return;
   if (state.projects.length === 0) {
     const empty = element("div", "empty");
     empty.append(
@@ -314,7 +320,12 @@ function startPolling(projectId) {
         clearInterval(state.pollTimer);
         state.pollTimer = null;
         dialog.close();
-        location.href = `p/${encodeURIComponent(projectId)}/`;
+        if (state.setupVisible) {
+          state.setupProjectId = projectId;
+          await refreshProjects();
+        } else {
+          location.href = `p/${encodeURIComponent(projectId)}/`;
+        }
         return;
       }
       if (status.status === "error") {
@@ -337,6 +348,49 @@ function startPolling(projectId) {
 function pollPending() {
   if (state.pending) startPolling(state.pending);
 }
+
+async function renderSetup() {
+  const select = document.getElementById("setup-project");
+  const selected = state.projects.find((item) => item.id === state.setupProjectId) || state.projects[0];
+  select.replaceChildren();
+  for (const project of state.projects) select.append(new Option(project.name, project.id));
+  const container = document.getElementById("setup-agent");
+  if (!selected) {
+    container.replaceChildren(element("p", "", "Add a project to see agent configuration."));
+    return;
+  }
+  state.setupProjectId = selected.id;
+  select.value = selected.id;
+  try {
+    const setup = await api(`api/projects/${encodeURIComponent(selected.id)}/setup`);
+    if (state.setupProjectId !== selected.id) return;
+    container.replaceChildren();
+    for (const [label, value] of [...Object.entries(setup.mcp), ["AGENTS.md / CLAUDE.md", setup.instructions]]) {
+      const heading = element("h4", "", label);
+      const pre = element("pre", "", value);
+      const copy = element("button", "btn", "Copy");
+      copy.type = "button";
+      copy.addEventListener("click", async () => {
+        await navigator.clipboard.writeText(value);
+        copy.textContent = "Copied";
+      });
+      container.append(heading, pre, copy);
+    }
+  } catch (error) { container.textContent = `Could not load setup: ${error.message}`; }
+}
+
+document.getElementById("setup-open").addEventListener("click", () => {
+  state.setupVisible = !state.setupVisible;
+  renderProjects();
+});
+document.getElementById("setup-add").addEventListener("click", openDialog);
+document.getElementById("setup-project").addEventListener("change", (event) => {
+  state.setupProjectId = event.target.value;
+  renderSetup();
+});
+document.getElementById("setup-model").addEventListener("click", () => {
+  document.getElementById("llm-open").click();
+});
 
 // ---------------------------------------------------------------------------
 // wiring
@@ -372,3 +426,12 @@ async function init() {
 }
 
 init();
+
+
+document.getElementById("quit-synapse").addEventListener("click", async () => {
+  if (!window.confirm("Quit SYNAPSE?")) return;
+  try {
+    await api("api/shutdown", {method: "POST"});
+    document.body.textContent = "SYNAPSE has stopped. You can close this window.";
+  } catch (error) { showError(`Could not quit: ${error.message}`); }
+});

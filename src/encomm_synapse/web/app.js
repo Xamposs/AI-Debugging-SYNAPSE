@@ -1239,6 +1239,7 @@ function renderFailures() {
   }
   for (const problem of state.problems) {
     const panel = element("div", "problem-card");
+    panel.dataset.problemId = problem.id;
     const badge = problem.test_suspect ? `${problem.kind} · test suspect` : problem.kind;
     panel.append(element("div", "problem-badge", `${badge.replace("_", " ")} · ${problem.tests.length} tests`));
     if (problem.diagnostic) panel.append(element("div", "message", problem.diagnostic.message));
@@ -1279,6 +1280,17 @@ function renderFailures() {
     group.append(element("summary", "problem-badge", `Flaky · ${flaky.length}`));
     for (const failure of flaky) group.append(testButton(failure));
     failuresBody.append(group);
+  }
+  const wanted = new URLSearchParams(location.search).get("problem");
+  if (wanted) {
+    const panel = Array.from(failuresBody.querySelectorAll("[data-problem-id]"))
+      .find((item) => item.dataset.problemId === wanted);
+    if (panel) {
+      failuresBody.classList.remove("collapsed");
+      panel.scrollIntoView({block: "center"});
+      panel.focus();
+      history.replaceState(null, "", location.pathname);
+    }
   }
   setText("failure-count", state.problems.length);
   updateStats();

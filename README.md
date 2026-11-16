@@ -2,29 +2,34 @@
 
 Live code graph with test, failure and suspiciousness signals for any repository.
 
-## Quick start
+## Install and start
 
-Install once from any terminal:
+Install once from a terminal on the owner's Windows machine:
 
 ```powershell
 uv tool install --editable "C:\Users\xampos\Desktop\AI Debugging tool\Encomm-Synapse"
+synapse grammars fetch
+synapse shortcut install --autostart
 ```
 
-Then run:
+Then double-click **SYNAPSE** on the Desktop. The hub opens in an app window;
+choose a project folder to index. Autostart starts the hub in the background at
+logon. The Desktop icon opens its window. `synapse app` does the same from a
+terminal; `synapse app --no-window` starts only the background hub. Use
+`synapse status` to see its address and `synapse stop` to stop it.
+
+To update, run `git pull` in this checkout. The editable installation picks up
+the changes; restart the hub with `synapse stop`, then double-click the icon.
+To uninstall:
 
 ```powershell
-synapse
+synapse shortcut remove
+uv tool uninstall encomm-synapse
 ```
 
-A browser opens on the **Projects** page. Pick any folder on the computer (browse or
-paste a path); SYNAPSE indexes it in the background and opens its live map at
-`/p/<id>/`. Several projects can stay registered and watched at the same time.
-
-```powershell
-synapse hub --no-browser   # serve the projects page without opening a browser
-synapse add PATH           # register a folder without starting a server
-synapse grammars fetch     # download grammars for new languages
-```
+Plain `synapse` still opens the existing projects hub in a browser. Other commands
+include `synapse hub --no-browser`, `synapse add PATH`, and
+`synapse grammars fetch`.
 
 The observed repository is read-only: SYNAPSE writes only to its own state directory
 under `%LOCALAPPDATA%\synapse` (or `$XDG_STATE_HOME/synapse` on other platforms).

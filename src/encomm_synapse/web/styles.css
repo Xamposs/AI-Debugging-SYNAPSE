@@ -1339,3 +1339,22 @@ dialog#add-dialog::backdrop {
 .grammar-warning { margin: 0; padding: 8px 16px; background: var(--panel); color: var(--txt); }
 .checks { position: absolute; right: 20px; bottom: 20px; width: 320px; z-index: 4; background: #121b29; border: 1px solid #344358; border-radius: 8px; }
 .checks-body { max-height: 250px; overflow: auto; padding: 8px; }
+
+/* First-run and reusable setup panel. */
+#setup-panel {
+  padding: 22px;
+  margin-bottom: 20px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+#setup-panel h2 { margin: 0 0 20px; }
+#setup-panel h3 { margin: 22px 0 8px; }
+#setup-panel p { color: var(--mut); }
+#setup-agent pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}

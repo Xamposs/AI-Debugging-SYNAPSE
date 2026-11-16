@@ -141,3 +141,27 @@ def test_watcher_only_touches_its_own_store(tmp_path: Path) -> None:
 
         assert events
         assert _node_changed(config / ts_id) == []
+
+
+def test_setup_uses_project_registration_without_writing_project(tmp_path: Path) -> None:
+    from encomm_synapse.doctor import _mcp_registration
+    from encomm_synapse.projects import ProjectRegistry
+
+    root = tmp_path / "project"
+    root.mkdir()
+    config = tmp_path / "config"
+    project = ProjectRegistry(config).add(root)
+    with TestClient(create_hub_app(config, watch=False), base_url=BASE) as client:
+        response = client.get(f"/api/projects/{project.id}/setup")
+        assert response.status_code == 200
+        assert response.json()["mcp"] == _mcp_registration(root)
+        assert "synapse_check" in response.json()["instructions"]
+        assert (
+            client.get(
+                f"/api/projects/{project.id}/setup", headers={"origin": "http://evil.example"}
+            ).status_code
+            == 403
+        )
+        assert client.get("/api/projects/0000000000000000/setup").status_code == 404
+        assert "Get started in three steps" in client.get("/").text
+    assert list(root.iterdir()) == []
