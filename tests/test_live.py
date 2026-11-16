@@ -64,7 +64,14 @@ def test_run_once_appends_graph_indexed_then_node_changed(tmp_path: Path) -> Non
         "graph.indexed",
         "node.changed",
     ]
-    assert events[-1].payload == {
+    entries = events[-1].payload["changes"]
+    assert all(entry["before_sha"] and entry["after_sha"] for entry in entries)
+    assert {
+        "changes": [
+            {key: entry[key] for key in ("id", "change", "kind", "path")} for entry in entries
+        ],
+        "changed_files": events[-1].payload["changed_files"],
+    } == {
         "changes": [
             {
                 "id": "pkg/store.py::Store.put",
@@ -90,7 +97,9 @@ def test_watcher_detects_an_edit(tmp_path: Path) -> None:
         live.stop()
 
     assert events
-    assert events[-1].payload["changes"] == [
+    entries = events[-1].payload["changes"]
+    assert all(entry["before_sha"] and entry["after_sha"] for entry in entries)
+    assert [{key: entry[key] for key in ("id", "change", "kind", "path")} for entry in entries] == [
         {
             "id": "pkg/store.py::Store.put",
             "change": "modified",

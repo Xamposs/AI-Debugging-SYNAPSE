@@ -26,6 +26,12 @@
       </div>
     </header>
 
+    <section class="timeline" aria-label="Test run timeline">
+      <span class="timeline-label">RUNS</span>
+      <div class="timeline-marks" id="timeline-marks"></div>
+      <div class="timeline-detail" id="timeline-detail" hidden></div>
+    </section>
+
     <p id="missing-grammars" class="grammar-warning" hidden></p>
     <nav class="boards" id="boards" aria-label="Repository boards"></nav>
 
@@ -36,7 +42,7 @@
       <span><b id="stat-symbols">0</b>symbols</span>
       <span><b id="stat-edges">0</b>edges</span>
       <span><b id="stat-changed">0</b>changed · 10 min</span>
-      <span><b id="stat-failing">0</b>failing</span>
+      <span><b id="stat-problems">0</b>problems (<b id="stat-failing">0</b> failing tests)</span>
       <span><b id="stat-unresolved">0</b>unresolved refs</span>
     </div>
 
@@ -104,7 +110,7 @@
 
       <section class="failures" id="failures">
         <button type="button" class="feed-head" id="failures-toggle" aria-expanded="true">
-          FAILURES <span id="failure-count">0</span>
+          PROBLEMS <span id="failure-count">0</span>
         </button>
         <div class="failures-body" id="failures-body"></div>
       </section>

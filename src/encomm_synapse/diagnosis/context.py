@@ -8,6 +8,7 @@ from collections import Counter
 from pathlib import Path
 
 from encomm_synapse.analysis import current_test_state, suspects
+from encomm_synapse.model import Node
 from encomm_synapse.paths import db_path
 from encomm_synapse.runner.adapters import detect_adapters, load_config
 from encomm_synapse.store import Store
@@ -34,13 +35,40 @@ def project_instructions(root: Path) -> str:
     return "# Project instructions\n" + "\n\n".join(instruction_rows)
 
 
-def build_context(root: Path, state: Path, limit: int) -> str:
+def node_source(root: Path, node: Node) -> str | None:
+    """Read a bounded indexed node excerpt without leaving the observed repository."""
+    root = root.resolve()
+    path = (root / node.path).resolve()
+    if not path.is_relative_to(root):
+        return None
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    first = max(node.start_line, 1)
+    last = min(node.end_line, first + 149, len(lines))
+    excerpt = "\n".join(f"{number}: {lines[number - 1]}" for number in range(first, last + 1))
+    return f"### {node.id}\n{excerpt}"
+
+
+def build_context(root: Path, state: Path, limit: int, problem_id: str | None = None) -> str:
     """Return the highest-priority context sections that fit the requested character limit."""
     root = root.resolve()
-    failures = current_test_state(state).failures[:10]
-    ranked = suspects(state, limit=5)
+    from encomm_synapse.problems import problems
+
+    grouped = problems(state, root)
+    if problem_id is not None:
+        grouped = [problem for problem in grouped if problem["id"] == problem_id]
+        if not grouped:
+            raise ValueError("unknown problem")
+        failures = [failure for problem in grouped for failure in problem["tests"]][:10]
+    else:
+        failures = current_test_state(state).failures[:10]
+    candidates = suspects(state, limit=15)
+    ranked = candidates[:5]
     with Store(db_path(state)) as store:
         nodes = store.nodes()
+        edges = store.edges()
         events = [event for event in store.events_since(0) if event.type == "node.changed"][-20:]
     by_id = {node.id: node for node in nodes}
     mix = Counter(node.lang for node in nodes if node.kind == "file")
@@ -48,12 +76,14 @@ def build_context(root: Path, state: Path, limit: int) -> str:
     node_ids: set[str] = {item.node_id for item in ranked}
     path_rows: list[str] = []
     path_files: set[str] = set()
+    path_nodes: set[str] = set()
     for failure in failures:
         row: list[str] = []
         for node_id in failure.get("failure_path", []):
             if not isinstance(node_id, str):
                 continue
             node_ids.add(node_id)
+            path_nodes.add(node_id)
             node = by_id.get(node_id)
             if node is not None:
                 path_files.add(node.path)
@@ -66,17 +96,21 @@ def build_context(root: Path, state: Path, limit: int) -> str:
         node = by_id.get(node_id)
         if node is None:
             continue
-        path = (root / node.path).resolve()
-        if not path.is_relative_to(root):
-            continue
-        try:
-            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError:
-            continue
-        first = max(node.start_line, 1)
-        last = min(node.end_line, first + 149, len(lines))
-        excerpt = "\n".join(f"{number}: {lines[number - 1]}" for number in range(first, last + 1))
-        source_rows.append(f"### {node_id}\n{excerpt}")
+        source = node_source(root, node)
+        if source is not None:
+            source_rows.append(source)
+    reachable = set(path_nodes)
+    frontier = set(path_nodes)
+    for _ in range(2):
+        following = {edge.dst for edge in edges if edge.kind == "calls" and edge.src in frontier}
+        frontier = following - reachable
+        reachable.update(frontier)
+    other_ids = reachable | {candidate.node_id for candidate in candidates}
+    other_rows = [
+        f"{node_id}, {by_id[node_id].path}:{by_id[node_id].start_line}"
+        for node_id in sorted(other_ids)
+        if node_id in by_id
+    ]
     directory_rows: list[str] = []
     for relative in sorted({str(Path(path).parent) for path in path_files}):
         directory = (root / relative).resolve()
@@ -98,22 +132,30 @@ def build_context(root: Path, state: Path, limit: int) -> str:
                 )[-4000:]
         trace = (trace or str(failure.get("frames") or ""))[:4000]
         failure_rows.append(f"{failure.get('test_id')}: {failure.get('message')}\n{trace}")
+    evidence = []
+    for problem in grouped:
+        change = problem.get("culprit_change") or {}
+        evidence.append(
+            f"{problem['id']} {problem['kind']} root={problem['root_node']} "
+            f"tests={', '.join(str(test['test_id']) for test in problem['tests'])}\n"
+            f"Culprit {change.get('id', 'unknown')}:\n{change.get('diff', '')}"
+        )
     sections = [
-        "# Languages and test adapters\n" + json.dumps({"languages": mix, "adapters": adapters}),
+        "# Problems, triage, and culprit diffs\n" + "\n".join(evidence),
         "# Current failures\n" + "\n".join(failure_rows),
         "# Failure paths\n" + "\n".join(path_rows),
         "# Suspects\n"
         + "\n".join(
             f"{item.node_id}: score={item.score} proximity={item.proximity}" for item in ranked
         ),
+        "# Other candidates\n" + "\n".join(other_rows),
         "# Source\n" + "\n".join(source_rows),
         project_instructions(root),
+        "# Languages and test adapters\n" + json.dumps({"languages": mix, "adapters": adapters}),
         "# Recent node changes\n"
         + "\n".join(
             f"{event.ts}: {json.dumps(event.payload, ensure_ascii=False)}" for event in events
         ),
         "# Failure-path directories\n" + "\n".join(directory_rows),
     ]
-    while len(sections) > 1 and len("\n\n".join(sections)) > limit:
-        sections.pop(0)
     return "\n\n".join(sections)[:limit]

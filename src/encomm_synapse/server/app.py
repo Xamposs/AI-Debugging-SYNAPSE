@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
 import encomm_synapse
@@ -144,6 +144,15 @@ def create_app(
             pending = store.events_since(after)
         return [event.model_dump() for event in pending[:MAX_EVENTS]]
 
+    @app.get("/api/changes/{seq}/diff", response_class=PlainTextResponse)
+    def diff(seq: int, node_id: str | None = None) -> PlainTextResponse:
+        from encomm_synapse.live.snapshots import change_diff
+
+        try:
+            return PlainTextResponse(change_diff(state_dir, seq, node_id), media_type="text/x-diff")
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
     @app.get("/api/view")
     def view(level: ViewLevel = "packages", scope: str = "") -> dict[str, Any]:
         return build_view(state_dir, level, scope)
@@ -160,6 +169,18 @@ def create_app(
             }
             for suspect in suspects(state_dir, limit=max(1, limit))
         ]
+
+    @app.get("/api/problems")
+    def problem_list() -> list[dict[str, Any]]:
+        from encomm_synapse.problems import problems
+
+        return problems(state_dir, root)
+
+    @app.get("/api/runs")
+    def runs(limit: int = 50) -> list[dict[str, Any]]:
+        from encomm_synapse.runs import run_history
+
+        return run_history(state_dir, limit)
 
     @app.get("/api/node/{node_id:path}")
     def node_detail(node_id: str) -> dict[str, Any]:

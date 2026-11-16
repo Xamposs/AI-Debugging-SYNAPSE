@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import re
+import shutil
 import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from collections.abc import Iterator, Sequence
@@ -427,12 +430,28 @@ def _ingest(
             store.replace_coverage(coverage)
 
         finished_at = datetime.now(UTC).isoformat()
-        statuses: list[tuple[str, str, str, str, str | None]] = []
+        statuses: dict[str, tuple[str, str, str, str, str | None]] = {}
+        priority = {"skipped": 0, "passed": 1, "failed": 2, "error": 2}
+        existing_statuses = store.test_statuses()
+        existing_runs = store.test_run_ids()
+        existing_details = store.test_details()
         for case in cases:
             test_id, _own_node = resolve_test_id(case.classname, case.name, file_paths, node_ids)
-            statuses.append((test_id, case.status, run_id, finished_at, details.get(test_id)))
+            previous = statuses.get(test_id)
+            if previous is None and existing_runs.get(test_id) == run_id:
+                old_status = existing_statuses[test_id]
+                previous = (test_id, old_status, run_id, finished_at, existing_details.get(test_id))
+                statuses[test_id] = previous
+            if previous is None or priority[case.status] > priority[previous[1]]:
+                statuses[test_id] = (
+                    test_id,
+                    case.status,
+                    run_id,
+                    finished_at,
+                    details.get(test_id),
+                )
         if statuses:
-            store.set_test_statuses(statuses)
+            store.set_test_statuses(statuses.values())
 
 
 def _prune(state_dir: Path) -> None:
@@ -529,6 +548,10 @@ class TestRunner:
         lock = RunLock(self.state_dir, identifier, config.timeout_s)
         lock.acquire()
         try:
+            with Store(db_path(self.state_dir)) as store:
+                previous = store.test_statuses()
+                start_seq = store.latest_seq()
+                files = {record.path: record.sha256 for record in store.files()}
             adapters = detect_adapters(self.root, config)
             if self.adapter_names is not None:
                 adapters = [adapter for adapter in adapters if adapter.name in self.adapter_names]
@@ -570,12 +593,97 @@ class TestRunner:
                     selection=list(selection),
                 )
             if len(adapters) == 1 and adapter.name in {"pytest", "custom"}:
-                return self._run(identifier, trigger, selection, config, adapter)
-            from encomm_synapse.runner.multirun import run_adapters
+                summary = self._run(identifier, trigger, selection, config, adapter)
+            else:
+                from encomm_synapse.runner.multirun import run_adapters
 
-            return run_adapters(self, identifier, trigger, selection, config, adapters)
+                summary = run_adapters(self, identifier, trigger, selection, config, adapters)
+            if config.rerun_failed and trigger != "flaky-rerun":
+                new_failures = [
+                    str(failure["test_id"])
+                    for failure in summary.failures
+                    if previous.get(str(failure["test_id"])) not in {"failed", "error"}
+                ]
+                if new_failures:
+                    self._rerun_failures(identifier, new_failures, start_seq, files)
+            from encomm_synapse.problems import problems
+            from encomm_synapse.triage import triage_failures
+
+            grouped = problems(self.state_dir, self.root)
+            self._append(
+                "problems.updated",
+                {
+                    "run_id": identifier,
+                    "problems": grouped,
+                    "flaky": [
+                        item
+                        for item in triage_failures(self.state_dir, self.root)
+                        if item["triage"] == "flaky"
+                    ],
+                },
+            )
+            return summary
         finally:
             lock.release()
+
+    def _unchanged_since(self, seq: int, files: dict[str, str]) -> bool:
+        """Avoid attributing a rerun flip to flakiness if a watched source changed."""
+        with Store(db_path(self.state_dir)) as store:
+            events = store.events_since(seq)
+        if any(
+            event.type == "node.changed"
+            or (event.type == "graph.indexed" and event.payload.get("changed_files"))
+            for event in events
+        ):
+            return False
+        for relative, digest in files.items():
+            try:
+                if hashlib.sha256((self.root / relative).read_bytes()).hexdigest() != digest:
+                    return False
+            except OSError:
+                return False
+        return True
+
+    def _rerun_failures(
+        self, run_id: str, failures: list[str], start_seq: int, files: dict[str, str]
+    ) -> None:
+        """Run new failures in a private state copy, keeping the public run log unchanged."""
+        if not self._unchanged_since(start_seq, files):
+            return
+        directory = self.state_dir / "reruns"
+        directory.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="rerun-", dir=directory) as temporary:
+            child = Path(temporary)
+            with (
+                contextlib.closing(sqlite3.connect(db_path(self.state_dir))) as source,
+                contextlib.closing(sqlite3.connect(db_path(child))) as destination,
+            ):
+                source.backup(destination)
+            config = self.state_dir / "tests.json"
+            if config.is_file():
+                shutil.copyfile(config, child / config.name)
+            runner = TestRunner(
+                self.root,
+                child,
+                extra_pythonpath=self.extra_pythonpath,
+                adapter_names=tuple(self.adapter_names) if self.adapter_names is not None else None,
+                excluded_env_values=self.excluded_env_values,
+            )
+            selected_adapter = runner.adapter()
+            selection = (
+                None
+                if selected_adapter is not None and selected_adapter.name == "custom"
+                else failures
+            )
+            summary = runner.run(trigger="flaky-rerun", selection=selection)
+            if summary.error or not self._unchanged_since(start_seq, files):
+                return
+            with Store(db_path(child)) as store:
+                statuses = store.test_statuses_for_run(summary.run_id)
+            with Store(db_path(self.state_dir)) as store:
+                store.add_rerun_history(
+                    run_id, {key: value for key, value in statuses.items() if key in failures}
+                )
 
     def _run(
         self,
@@ -697,7 +805,7 @@ class TestRunner:
                     "failure_path": path,
                 }
                 failures.append(payload)
-                details[test_id] = json.dumps(payload)
+                details[test_id] = json.dumps({**payload, "text": case.text})
                 self._append("test.result", payload)
 
         if cases or trace.is_file():

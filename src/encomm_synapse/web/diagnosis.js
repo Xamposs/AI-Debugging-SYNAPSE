@@ -120,7 +120,12 @@ document.getElementById("diagnosis-start").addEventListener("click", async () =>
   diagnosisEvents.replaceChildren();
   diagnosisResult.replaceChildren();
   diagnosisStatus.textContent = "Starting diagnosis…";
-  const response = await fetch("api/diagnose", { method: "POST" });
+  const problemId = window.selectedDiagnosisProblem;
+  window.selectedDiagnosisProblem = null;
+  const response = await fetch("api/diagnose", {
+    method: "POST",
+    ...(problemId ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify({ problem_id: problemId }) } : {}),
+  });
   const body = await response.json();
   if (!response.ok) {
     diagnosisStatus.textContent = body.detail || "Could not start diagnosis.";

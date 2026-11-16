@@ -119,7 +119,16 @@ def test_fake_toolchain_isolated_run(
     assert event is not None
     assert event.payload["suspects"][0]["node_id"].startswith(code + "::")
     assert event.payload["suspects"][0]["score"] == 0.0
-    calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    all_calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    initial_count = 3 if tool == "ctest" else 1
+    assert len(all_calls) == initial_count * 2
+    calls = all_calls[:initial_count]
+    rerun_calls = all_calls[initial_count:]
+    assert [call["tool"] for call in rerun_calls] == [call["tool"] for call in calls]
+    if tool in {"maven", "gradle"}:
+        assert Path(rerun_calls[-1]["cwd"]).is_relative_to(state.resolve() / "reruns")
+    else:
+        assert Path(rerun_calls[-1]["cwd"]) == root.resolve()
     final_args = calls[-1]["args"]
     if tool not in {"maven", "gradle"}:
         assert Path(calls[-1]["cwd"]) == root.resolve()
@@ -257,7 +266,7 @@ def test_multiple_available_adapters_are_merged_in_order(
     calls = [
         json.loads(line) for line in (tmp_path / "calls").read_text(encoding="utf-8").splitlines()
     ]
-    assert [call["tool"] for call in calls] == ["go", "cargo"]
+    assert [call["tool"] for call in calls] == ["go", "cargo", "go", "cargo"]
     with Store(db_path(state)) as store:
         events = store.events_since(0)
     assert sum(event.type == "test.run.started" for event in events) == 1

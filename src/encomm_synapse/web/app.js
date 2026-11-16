@@ -72,6 +72,8 @@ const state = {
     coverageNodes: 0,
   },
   suspects: [],
+  problems: [],
+  runs: [],
   diagnosisNode: null,
   nodePaths: new Map(),
   lastFailureDraw: 0,
@@ -741,7 +743,8 @@ function updateStats() {
   const cutoff = Date.now() - TINT_MS;
   state.changeTimes = state.changeTimes.filter((stamp) => stamp >= cutoff);
   setText("stat-changed", fmt(state.changeTimes.length));
-  const failing = state.tests.failures.length;
+  const failing = state.tests.failures.filter((failure) => failure.triage !== "flaky").length;
+  setText("stat-problems", fmt(state.problems.length));
   setText("stat-failing", fmt(failing));
   const failingLabel = document.getElementById("stat-failing");
   if (failingLabel) failingLabel.classList.toggle("danger", failing > 0);
@@ -1037,6 +1040,7 @@ function renderFeed() {
       feedBody.append(notice);
       continue;
     }
+    const entry = element("div", "feed-entry");
     const button = document.createElement("button");
     button.type = "button";
     button.className = `feed-row${row.change.change === "removed" ? " removed" : ""}`;
@@ -1045,7 +1049,12 @@ function renderFeed() {
     button.append(element("span", "what", row.change.change));
     button.append(document.createTextNode(` · ${row.change.id}`));
     button.addEventListener("click", () => openFromFeed(row.change));
-    feedBody.append(button);
+    const diff = element("a", "feed-diff", "diff");
+    diff.href = `api/changes/${row.seq}/diff?node_id=${encodeURIComponent(row.change.id)}`;
+    diff.target = "_blank";
+    diff.rel = "noopener";
+    entry.append(button, diff);
+    feedBody.append(entry);
   }
   setText("feed-count", state.feed.length);
 }
@@ -1130,16 +1139,20 @@ async function openSuspect(nodeId) {
 
 function renderFailures() {
   failuresBody.replaceChildren();
-  if (state.tests.failures.length === 0) {
-    failuresBody.append(element("div", "meta", "no failures"));
+  if (state.problems.length === 0) {
+    failuresBody.append(element("div", "meta", "no problems"));
   }
-  for (const failure of state.tests.failures) {
+  function testButton(failure) {
     const row = document.createElement("button");
     row.type = "button";
     row.className = `failure-row${state.tests.selected === failure ? " on" : ""}`;
     row.title = failure.test_id || "";
     row.append(element("span", "name", failure.name || failure.test_id));
     row.append(element("div", "message", firstLine(failure.message) || failure.status));
+    if (failure.triage) row.append(element("div", "where", failure.triage.replace("_", " ")));
+    if (failure.triage === "flaky") {
+      row.append(element("div", "where", (failure.flip_history || []).map((item) => item.status).join(" → ")));
+    }
     const path = failure.failure_path || [];
     row.append(element("div", "where", path.length > 0 ? path[path.length - 1] : failure.test_id));
     row.addEventListener("click", () => {
@@ -1150,9 +1163,50 @@ function renderFailures() {
     row.addEventListener("dblclick", () => {
       openFailure(failure);
     });
-    failuresBody.append(row);
+    return row;
   }
-  setText("failure-count", state.tests.failures.length);
+  for (const problem of state.problems) {
+    const panel = element("div", "problem-card");
+    const badge = problem.test_suspect ? `${problem.kind} · test suspect` : problem.kind;
+    panel.append(element("div", "problem-badge", `${badge.replace("_", " ")} · ${problem.tests.length} tests`));
+    if (problem.root_node) {
+      const focus = element("button", "problem-link", problem.root_node);
+      focus.type = "button";
+      focus.addEventListener("click", () => openSuspect(problem.root_node));
+      panel.append(focus);
+    }
+    if (problem.culprit_change) {
+      const change = problem.culprit_change;
+      const link = element("a", "problem-link", `changed ${formatTime(Date.parse(change.ts))} — ${change.id}`);
+      link.href = `api/changes/${change.seq}/diff?node_id=${encodeURIComponent(change.id)}`;
+      link.target = "_blank";
+      link.rel = "noopener";
+      panel.append(link);
+    }
+    const diagnose = element("button", "problem-link", "Diagnose this problem");
+    diagnose.type = "button";
+    diagnose.addEventListener("click", () => {
+      window.selectedDiagnosisProblem = problem.id;
+      document.getElementById("diagnose-open").click();
+    });
+    panel.append(diagnose);
+    const details = document.createElement("details");
+    details.append(element("summary", "", `${problem.tests.length} tests`));
+    for (const failure of problem.tests) {
+      const live = state.tests.failures.find((item) => item.test_id === failure.test_id) || failure;
+      details.append(testButton(live));
+    }
+    panel.append(details);
+    failuresBody.append(panel);
+  }
+  const flaky = state.tests.failures.filter((failure) => failure.triage === "flaky");
+  if (flaky.length) {
+    const group = document.createElement("details");
+    group.append(element("summary", "problem-badge", `Flaky · ${flaky.length}`));
+    for (const failure of flaky) group.append(testButton(failure));
+    failuresBody.append(group);
+  }
+  setText("failure-count", state.problems.length);
   updateStats();
   renderLegend();
   state.dirty = true;
@@ -1160,8 +1214,8 @@ function renderFailures() {
 
 function renderTests() {
   const last = state.tests.lastRun;
-  const failing = state.tests.failures.length;
-  let text = failing ? `✗ ${fmt(failing)} failing` : "✓ all known passing";
+  const failing = state.tests.failures.filter((failure) => failure.triage !== "flaky").length;
+  let text = `${fmt(state.problems.length)} problems (${fmt(failing)} failing tests)`;
   let lastText = "";
   let className = "testpill";
   className += failing ? " fail" : " pass";
@@ -1190,11 +1244,75 @@ async function loadFailures() {
     state.tests.failures = Array.isArray(failures) ? failures : [];
     const selectedId = state.tests.selected && state.tests.selected.test_id;
     state.tests.selected = state.tests.failures.find((failure) => failure.test_id === selectedId) || state.tests.failures[0] || null;
+    await loadProblems();
     renderFailures();
     renderTests();
   } catch (error) {
     console.error("test failures request failed", error);
   }
+}
+
+async function loadProblems() {
+  try {
+    const response = await fetch("api/problems");
+    if (!response.ok) return;
+    const data = await response.json();
+    state.problems = Array.isArray(data) ? data : [];
+    renderFailures();
+    renderTests();
+  } catch (error) {
+    console.error("problems request failed", error);
+  }
+}
+
+async function loadRuns() {
+  try {
+    const response = await fetch("api/runs?limit=50");
+    if (!response.ok) return;
+    const data = await response.json();
+    state.runs = Array.isArray(data) ? data : [];
+    renderTimeline();
+  } catch (error) {
+    console.error("run history request failed", error);
+  }
+}
+
+function renderTimeline() {
+  const marks = document.getElementById("timeline-marks");
+  marks.replaceChildren();
+  for (const run of [...state.runs].reverse()) {
+    if ((run.changes || []).length) {
+      const tick = element("span", "timeline-tick", "│");
+      tick.title = `${run.changes.length} preceding changes`;
+      marks.append(tick);
+    }
+    const mark = element("button", `timeline-mark${run.problems_count === null ? " unknown" : run.problems_count ? " fail" : ""}`, "●");
+    mark.type = "button";
+    mark.title = `${run.finished_at || "run"} · ${run.problems_count ?? "unknown"} problems`;
+    mark.addEventListener("click", () => showRun(run));
+    marks.append(mark);
+  }
+}
+
+function showRun(run) {
+  const detail = document.getElementById("timeline-detail");
+  detail.replaceChildren();
+  const close = element("button", "btn", "Close");
+  close.type = "button";
+  close.addEventListener("click", () => { detail.hidden = true; });
+  detail.append(close);
+  detail.append(element("h3", "", `Run ${run.run_id} · ${run.finished_at || ""}`));
+  detail.append(element("div", "", `${run.problems_count ?? "unknown"} problems · ${JSON.stringify(run.totals || {})}`));
+  detail.append(element("h4", "", "Problems and failures"));
+  for (const problem of run.problems || []) {
+    detail.append(element("div", "", `${problem.kind} · ${problem.root_node || problem.id}`));
+    for (const failure of problem.tests || []) detail.append(element("div", "", `  ${failure.test_id}`));
+  }
+  if (!(run.problems || []).length) detail.append(element("div", "", "none recorded"));
+  detail.append(element("h4", "", "Preceding changes"));
+  for (const change of run.changes || []) detail.append(element("div", "", `${change.change} · ${change.id}`));
+  if (!(run.changes || []).length) detail.append(element("div", "", "none recorded"));
+  detail.hidden = false;
 }
 
 function applyStatus(status) {
@@ -1332,6 +1450,11 @@ function handleEvent(event) {
     return;
   }
   if (event.type === "test.result") {
+    return;
+  }
+  if (event.type === "problems.updated") {
+    loadFailures();
+    loadRuns();
     return;
   }
   if (event.type === "test.run.finished") {
@@ -1627,6 +1750,7 @@ async function init() {
   connect();
   await loadFeed();
   await loadTests();
+  await loadRuns();
 }
 
 init();

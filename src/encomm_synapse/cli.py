@@ -79,6 +79,15 @@ def _build_parser() -> argparse.ArgumentParser:
     watch_parser.add_argument("path", help="repository root to observe")
     watch_parser.add_argument("--state-dir", default=None, help="override the state directory")
 
+    check_parser = commands.add_parser("check", help="check tests affected by recent changes")
+    check_parser.add_argument("path", help="repository root to observe")
+    check_parser.add_argument("--state-dir", default=None, help="override the state directory")
+    check_parser.add_argument(
+        "--since", type=int, default=None, help="start after an event sequence"
+    )
+    check_parser.add_argument("--json", dest="as_json", action="store_true")
+    check_parser.add_argument("--timeout", type=float, default=120.0, metavar="S")
+
     mcp_parser = commands.add_parser("mcp", help="serve this project to a coding agent over MCP")
     mcp_parser.add_argument("path", nargs="?", default=None, help="repository root to observe")
     mcp_parser.add_argument(
@@ -190,7 +199,7 @@ def _mcp(root: Path, state_dir: Path) -> int:
 
     summary = Indexer(root, state_dir).index()
     print(f"indexed {summary.files} files into {state_dir}", file=sys.stderr)
-    create_mcp_server(root, state_dir).run("stdio")
+    create_mcp_server(root, state_dir, enable_gate=True).run("stdio")
     return 0
 
 
@@ -262,6 +271,29 @@ def main(argv: list[str] | None = None) -> int:
         if root is None:
             return 2
         return _watch(root, _state_dir(root, args.state_dir))
+
+    if args.command == "check":
+        from encomm_synapse.check import check
+
+        root = _require_directory(args.path)
+        if root is None:
+            return 2
+        result = check(root, _state_dir(root, args.state_dir), args.since, args.timeout)
+        if args.as_json:
+            print(json.dumps(result, ensure_ascii=False))
+        else:
+            print(result["verdict"])
+            if result.get("reason"):
+                print(result["reason"])
+            for problem in result.get("problems", []):
+                print(f"{problem['kind']}: {problem['root_node'] or problem['id']}")
+                for failure in problem["tests"]:
+                    print(f"  {failure['test_id']}")
+                change = problem.get("culprit_change")
+                if change:
+                    print(f"  changed: {change['id']} (event {change['seq']})")
+                    print(change.get("diff", ""))
+        return {"clean": 0, "broken": 1, "unknown": 2}[result["verdict"]]
 
     if args.command == "mcp":
         if args.project is not None:

@@ -493,6 +493,50 @@ body {
   display: none;
 }
 
+.feed-entry {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.timeline {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 34px;
+  padding: 3px 20px;
+  border-bottom: 1px solid var(--line);
+  position: relative;
+  font: 11px ui-monospace, Consolas, monospace;
+}
+
+.timeline-label { color: var(--mut); }
+.timeline-marks { display: flex; gap: 8px; overflow-x: auto; align-items: center; }
+.timeline-tick { color: var(--blue); }
+.timeline-mark { border: 0; background: none; color: #4ade80; cursor: pointer; font: inherit; }
+.timeline-mark.fail { color: var(--red); }
+.timeline-mark.unknown { color: var(--mut); }
+.timeline-detail {
+  position: absolute;
+  z-index: 10;
+  top: 32px;
+  left: 20px;
+  max-height: 45vh;
+  max-width: min(600px, 90vw);
+  overflow: auto;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: #12151b;
+  color: var(--txt);
+  white-space: pre-wrap;
+}
+
+.feed-diff {
+  color: var(--blue);
+  flex: none;
+}
+
 .feed-row {
   display: block;
   width: 100%;
@@ -506,6 +550,7 @@ body {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  min-width: 0;
 }
 
 .feed-row:hover {
@@ -555,6 +600,29 @@ body {
   color: var(--mut);
   padding: 4px 0;
   font-family: inherit;
+}
+
+.problem-card {
+  border-bottom: 1px solid var(--line);
+  padding: 7px 0;
+}
+
+.problem-badge {
+  color: var(--red);
+  font-weight: 700;
+  margin-bottom: 4px;
+}
+
+.problem-link {
+  display: block;
+  color: var(--blue);
+  background: none;
+  border: 0;
+  padding: 3px 0;
+  font: inherit;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
 }
 
 .failure-row {

@@ -105,11 +105,16 @@ class LiveIndexer:
     def _pass(self) -> list[NodeChange]:
         with self._pass_lock:
             try:
-                cold = not self._has_nodes()
-                _summary, changes = Indexer(self.root, self.state_dir).index_with_changes()
-                if not changes or cold:
+                indexer = Indexer(self.root, self.state_dir)
+
+                def append(changes: list[NodeChange], seq: int | None) -> None:
+                    if changes and not indexer.was_cold:
+                        self._append_changes(changes, seq)
+
+                indexer.on_indexed = append
+                _summary, changes = indexer.index_with_changes()
+                if not changes or indexer.was_cold:
                     return changes
-                self._append_changes(changes)
                 if self.on_changes is not None:
                     self.on_changes(changes)
             except Exception:
@@ -121,14 +126,35 @@ class LiveIndexer:
         with Store(db_path(self.state_dir)) as store:
             return store.count_nodes() > 0
 
-    def _append_changes(self, changes: list[NodeChange]) -> None:
+    def _append_changes(self, changes: list[NodeChange], index_seq: int | None = None) -> None:
+        from encomm_synapse.live.snapshots import version_pair
+
         with Store(db_path(self.state_dir)) as store:
-            latest = store.latest_event("graph.indexed")
+            latest = (
+                store.event(index_seq)
+                if index_seq is not None
+                else store.latest_event("graph.indexed")
+            )
             changed_files = list(latest.payload.get("changed_files", [])) if latest else []
+            entries = []
+            for change in changes:
+                before, after = (
+                    version_pair(store, latest.seq, change.path) if latest else (None, None)
+                )
+                entries.append(
+                    {
+                        **change.model_dump(),
+                        "before_sha": before,
+                        "after_sha": after,
+                        "before_lines": change.before_lines,
+                        "after_lines": change.after_lines,
+                    }
+                )
             store.append_event(
                 "node.changed",
                 {
-                    "changes": [change.model_dump() for change in changes],
+                    "changes": entries,
                     "changed_files": changed_files,
                 },
+                relink_file_versions_from=latest.seq if latest is not None else None,
             )

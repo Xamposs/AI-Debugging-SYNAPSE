@@ -12,7 +12,6 @@ from typing import Any
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse, PlainTextResponse
 
-from encomm_synapse.analysis import current_test_state
 from encomm_synapse.diagnosis.consensus import SYSTEM_RULES, diagnose
 from encomm_synapse.diagnosis.context import project_instructions
 from encomm_synapse.llm.config import load_config, redact, secrets
@@ -44,7 +43,9 @@ class DiagnosisService:
                 results.append(payload)
         return results
 
-    def start(self, *, keep_work: bool = False) -> str:
+    def start(
+        self, *, keep_work: bool = False, problem_id: str | None = None, automatic: bool = False
+    ) -> str:
         if self.state.resolve().is_relative_to(self.root.resolve()):
             raise ValueError("diagnosis state directory must be outside the target")
         if (self.config_dir or default_config_dir()).resolve().is_relative_to(self.root.resolve()):
@@ -52,6 +53,11 @@ class DiagnosisService:
         config = load_config(self.config_dir)
         if not config.roles.a:
             raise ValueError("roles.a must name a configured provider")
+        if problem_id is not None:
+            from encomm_synapse.problems import problems
+
+            if not any(item["id"] == problem_id for item in problems(self.state, self.root)):
+                raise LookupError("unknown problem")
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 raise RuntimeError("a diagnosis is already running")
@@ -60,11 +66,21 @@ class DiagnosisService:
             def work() -> None:
                 try:
                     diagnose(
-                        self.root, self.state, config, diagnosis_id=identifier, keep_work=keep_work
+                        self.root,
+                        self.state,
+                        config,
+                        diagnosis_id=identifier,
+                        keep_work=keep_work,
+                        **({"problem_id": problem_id} if problem_id is not None else {}),
                     )
                 except Exception as exc:
                     message = redact(str(exc), secrets(config))
-                    failure = {"id": identifier, "status": "error", "error": message}
+                    failure = {
+                        "id": identifier,
+                        "status": "error",
+                        "error": message,
+                        "problem_id": problem_id,
+                    }
                     directory = self.state / "diagnosis" / identifier
                     directory.mkdir(parents=True, exist_ok=True)
                     (directory / "result.json").write_text(
@@ -74,7 +90,23 @@ class DiagnosisService:
                     )
                     with Store(db_path(self.state)) as store:
                         store.append_event("diagnosis.finished", failure)
+                finally:
+                    if config.auto_diagnose:
+                        running = threading.current_thread()
 
+                        def advance() -> None:
+                            running.join()
+                            self.auto_after_tests()
+
+                        threading.Thread(
+                            target=advance, name="synapse-auto-next", daemon=True
+                        ).start()
+
+            if automatic:
+                with Store(db_path(self.state)) as store:
+                    store.append_event(
+                        "diagnosis.auto.started", {"problem_id": problem_id, "id": identifier}
+                    )
             self._thread = threading.Thread(
                 target=work, name=f"synapse-diagnosis-{identifier}", daemon=True
             )
@@ -83,16 +115,31 @@ class DiagnosisService:
 
     def auto_after_tests(self) -> None:
         try:
+            from encomm_synapse.problems import problems
+
             config = load_config(self.config_dir)
-            failures = sorted(
-                str(item["test_id"]) for item in current_test_state(self.state).failures
-            )
-            if not config.auto_diagnose or not failures:
+            if not config.auto_diagnose:
                 return
-            if any(result.get("failure_ids") == failures for result in self.results()):
+            results = self.results()
+            with Store(db_path(self.state)) as store:
+                attempted = {
+                    event.payload.get("problem_id")
+                    for event in store.events_since(0)
+                    if event.type == "diagnosis.auto.started"
+                }
+            for problem in problems(self.state, self.root):
+                if problem["kind"] not in {"regression", "new_test"} or problem["id"] in attempted:
+                    continue
+                ids = sorted(str(item["test_id"]) for item in problem["tests"])
+                if any(
+                    result.get("problem_id") == problem["id"]
+                    or (not result.get("problem_id") and result.get("failure_ids") == ids)
+                    for result in results
+                ):
+                    continue
+                self.start(problem_id=problem["id"], automatic=True)
                 return
-            self.start()
-        except (OSError, ValueError, RuntimeError):
+        except (OSError, ValueError, RuntimeError, LookupError):
             return
 
 
@@ -108,9 +155,14 @@ def install_diagnosis_api(app: FastAPI, service: DiagnosisService) -> None:
         return result
 
     @app.post("/api/diagnose")
-    def start_diagnosis() -> JSONResponse:
+    def start_diagnosis(body: dict[str, Any] | None = None) -> JSONResponse:
         try:
-            identifier = service.start()
+            problem_id = body.get("problem_id") if body else None
+            if problem_id is not None and not isinstance(problem_id, str):
+                raise ValueError("invalid problem id")
+            identifier = service.start(problem_id=problem_id)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail="unknown problem") from exc
         except ValueError as exc:
             raise HTTPException(
                 status_code=400, detail="invalid LLM configuration or missing role a"

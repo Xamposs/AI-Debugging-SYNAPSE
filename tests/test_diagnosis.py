@@ -206,6 +206,69 @@ def test_json_extraction_and_retry(fake_server: FakeServer) -> None:
     )
 
 
+def test_precise_answer_rejection_reasons(fake_server: FakeServer) -> None:
+    provider_a = provider(fake_server, "a")
+    cases: list[tuple[list[Any], str]] = [
+        (["not json", "still not json"], "invalid_json"),
+        ([{"root_cause_node": "node"}, {"root_cause_node": "node"}], "schema_error: explanation"),
+        ([answer("unknown"), answer("unknown")], "unknown_node"),
+        (["401"], "provider_error"),
+    ]
+    for responses, expected in cases:
+        fake_server.answers["a"] = responses
+        result = consensus._ask(provider_a, "", 2, time.monotonic() + 5, {"node"})
+        assert result["error"] == expected
+
+
+def test_unlisted_indexed_node_gets_source_followup_in_same_round(
+    fake_server: FakeServer,
+    failing_project: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, state = failing_project
+    hidden = root / "calc" / "hidden.py"
+    hidden.write_text(f"def hidden():\n    return '{SECRET}'\n", encoding="utf-8")
+    Indexer(root, state).index()
+    initial = build_context(root, state, 60000)
+    node_id = "calc/hidden.py::hidden"
+    assert node_id not in initial
+    fake_server.answers["a"] = [answer(node_id, "FIX"), answer(node_id, "FIX")]
+    monkeypatch.setattr(
+        consensus, "verify_patch", lambda *_args, **_kwargs: {"verdict": "fixed", "patch": ""}
+    )
+    config = LlmConfig(providers={"a": provider(fake_server, "a", key=SECRET)}, roles=Roles(a="a"))
+    result = diagnose(root, state, config)
+    assert result["root_cause_node"] == node_id
+    assert result["answers"][0]["model_calls"] == 2
+    assert len(result["answers"]) == 1
+    messages = fake_server.requests[-1]["body"]["messages"]
+    assert [message["role"] for message in messages] == ["system", "user", "assistant", "user"]
+    assert "Source you asked about" in messages[-1]["content"]
+    assert "def hidden" in messages[-1]["content"]
+    assert SECRET not in messages[-1]["content"]
+    assert "[REDACTED]" in messages[-1]["content"]
+
+
+def test_context_lists_two_hop_candidates(failing_project: tuple[Path, Path]) -> None:
+    root, state = failing_project
+    path = root / "calc" / "core.py"
+    text = path.read_text(encoding="utf-8").replace(
+        "return sum(checked(v) for v in values)",
+        "return first(sum(checked(v) for v in values))",
+    )
+    path.write_text(
+        text
+        + "\n\ndef first(value):\n    return second(value)\n"
+        + "\n\ndef second(value):\n    return value\n",
+        encoding="utf-8",
+    )
+    Indexer(root, state).index()
+    context = build_context(root, state, 60000)
+    candidates = context.split("# Other candidates\n", 1)[1].split("\n\n# Source", 1)[0]
+    assert "calc/core.py::first, calc/core.py:" in candidates
+    assert "calc/core.py::second, calc/core.py:" in candidates
+
+
 def test_real_patch_verdicts_and_target_snapshot(failing_project: tuple[Path, Path]) -> None:
     root, state = failing_project
     before = snapshot(root)
@@ -250,6 +313,23 @@ def test_context_includes_evidence_and_respects_limit(failing_project: tuple[Pat
     assert "calc/core.py::checked" in context
     assert "1: def checked" in context
     assert len(build_context(root, state, 120)) <= 120
+
+
+def test_diagnose_one_problem_uses_its_failure_ids(
+    fake_server: FakeServer, failing_project: tuple[Path, Path]
+) -> None:
+    from encomm_synapse.problems import problems
+
+    root, state = failing_project
+    problem = problems(state, root)[0]
+    old = (root / "calc/core.py").read_text(encoding="utf-8")
+    fixed = old.replace('raise ValueError(f"negative value: {value}")', "return value")
+    fake_server.answers["a"] = [answer(patch=diff("calc/core.py", old, fixed))]
+    config = LlmConfig(providers={"a": provider(fake_server, "a")}, roles=Roles(a="a"))
+    result = diagnose(root, state, config, problem_id=problem["id"])
+    assert result["problem_id"] == problem["id"]
+    assert result["failure_ids"] == [test["test_id"] for test in problem["tests"]]
+    assert result["status"] == "verified"
 
 
 def test_verification_refuses_to_copy_a_configured_secret(
@@ -442,10 +522,13 @@ def test_consensus_decision_matrix(
         deadline: float,
         valid_nodes: set[str] | None = None,
         user_rules: str = "",
+        source_for_node: Any = None,
     ) -> dict[str, Any]:
         if model.model == "a":
             deadline = time.monotonic() - 1
-        return original_ask(model, user, timeout, deadline, valid_nodes, user_rules)
+        return original_ask(
+            model, user, timeout, deadline, valid_nodes, user_rules, source_for_node
+        )
 
     monkeypatch.setattr(consensus, "_ask", expire_model_a)
     fake_server.answers["b"] = [answer(b, "BAD")]

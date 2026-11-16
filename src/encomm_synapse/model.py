@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 NodeKind = Literal["file", "class", "function", "method", "interface", "module", "type"]
 EdgeKind = Literal["contains", "calls", "references"]
@@ -34,6 +34,8 @@ class NodeChange(BaseModel):
     change: Literal["added", "removed", "modified"]
     kind: NodeKind
     path: str
+    before_lines: tuple[int, int] | None = Field(default=None, exclude=True)
+    after_lines: tuple[int, int] | None = Field(default=None, exclude=True)
 
 
 class Edge(BaseModel):

@@ -66,6 +66,15 @@ then read relevant code with `synapse_node`. After editing, call
 to `synapse_run_tests`. Check `synapse_failures` again.
 ```
 
+## Make your agent check its own work
+
+Add this paragraph to a project's `AGENTS.md` or `CLAUDE.md`:
+
+> Before you finish a task, call `synapse_check`. If it reports `broken`, fix the regressions it lists (or explain why the test is wrong) and call it again.
+
+The equivalent command is `synapse check PATH --json`. It returns exit code 0 for clean,
+1 for broken, and 2 when the result is unknown.
+
 ## Benchmark
 
 `synapse bench PATH` seeds small Python mutations in a temporary copy and measures whether

@@ -95,6 +95,9 @@ class TestService:
         adapter = self.adapter()
         adapters = detect_adapters(self.root, config)
         tests_now = current_test_state(self.state_dir)
+        from encomm_synapse.triage import triage_failures
+
+        triaged = triage_failures(self.state_dir, self.root)
         with Store(db_path(self.state_dir)) as store:
             coverage_tests, coverage_nodes = store.coverage_counts()
         return {
@@ -110,14 +113,16 @@ class TestService:
             "selection": selection,
             "coverage_tests": coverage_tests,
             "coverage_nodes": coverage_nodes,
-            "failing": tests_now.failing,
+            "failing": sum(1 for item in triaged if item["triage"] != "flaky"),
             "known_tests": tests_now.known_tests,
             "last_run": self.last_run(),
         }
 
     def failures(self) -> list[dict[str, Any]]:
         """Return the current failures: the stored detail of every failing test."""
-        return current_test_state(self.state_dir).failures
+        from encomm_synapse.triage import triage_failures
+
+        return triage_failures(self.state_dir, self.root)
 
     def last_run(self) -> dict[str, Any] | None:
         """Return the payload of the newest ``test.run.finished`` event."""
@@ -269,7 +274,14 @@ def update_config(service: TestService, body: UpdateConfig) -> dict[str, Any]:
     current = service.config()
     command = body.command if "command" in body.model_fields_set else current.command
     auto_run = body.auto_run if body.auto_run is not None else current.auto_run
-    service.set_config(TestConfig(command=command, auto_run=auto_run, timeout_s=current.timeout_s))
+    service.set_config(
+        TestConfig(
+            command=command,
+            auto_run=auto_run,
+            timeout_s=current.timeout_s,
+            rerun_failed=current.rerun_failed,
+        )
+    )
     return service.status()
 
 

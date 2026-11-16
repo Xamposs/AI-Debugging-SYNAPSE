@@ -25,6 +25,7 @@ class TestConfig:
     command: list[str] | None = None
     auto_run: bool | None = None
     timeout_s: float = DEFAULT_TIMEOUT_S
+    rerun_failed: int = 1
 
 
 @dataclass(frozen=True)
@@ -116,7 +117,13 @@ def load_config(state_dir: Path) -> TestConfig:
     timeout_s = (
         float(timeout) if isinstance(timeout, (int, float)) and timeout > 0 else (DEFAULT_TIMEOUT_S)
     )
-    return TestConfig(command=command, auto_run=auto_run, timeout_s=timeout_s)
+    rerun = raw.get("rerun_failed", 1)
+    rerun_failed = (
+        rerun if isinstance(rerun, int) and not isinstance(rerun, bool) and rerun >= 0 else 1
+    )
+    return TestConfig(
+        command=command, auto_run=auto_run, timeout_s=timeout_s, rerun_failed=rerun_failed
+    )
 
 
 def auto_run_enabled(config: TestConfig, adapter: Adapter | None) -> bool:
@@ -133,6 +140,7 @@ def save_config(state_dir: Path, config: TestConfig) -> None:
         "command": config.command,
         "auto_run": config.auto_run,
         "timeout_s": config.timeout_s,
+        "rerun_failed": config.rerun_failed,
     }
     config_path(state_dir).write_text(json.dumps(payload, indent=2) + "\n", "utf-8")
 

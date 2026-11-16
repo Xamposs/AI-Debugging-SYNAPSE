@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import time
 import uuid
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -12,7 +13,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from encomm_synapse.analysis import current_test_state
-from encomm_synapse.diagnosis.context import build_context
+from encomm_synapse.diagnosis.context import build_context, node_source
 from encomm_synapse.diagnosis.verify import verify_patch
 from encomm_synapse.llm.client import LlmError, complete
 from encomm_synapse.llm.config import LlmConfig, Provider, redact, secrets
@@ -20,7 +21,7 @@ from encomm_synapse.paths import db_path
 from encomm_synapse.store import Store
 
 SYSTEM_RULES = """Answer with one JSON object only:
-{"root_cause_node": "<node id from the context>", "explanation": "...", "confidence": 0.0,
+{"root_cause_node": "<indexed node id>", "explanation": "...", "confidence": 0.0,
 "edits": [{"path": "<relative path>", "old": "<exact source>", "new": "<replacement>"}],
 "patch": "<alternative unified diff with a/ and b/ paths, or empty>"}.
 Prefer edits: copy old exactly from the source in the context, with enough lines to be unique.
@@ -30,8 +31,8 @@ Make the smallest patch that fixes the root cause, not the symptom.
 In a review round you see the other model's answer and real test results of both patches;
 keep or change your answer on evidence and say which in explanation."""
 RETRY = (
-    "Your previous answer was not valid JSON for the schema; "
-    "answer again with the JSON object only."
+    "Your previous answer could not be accepted; answer again with a valid JSON object "
+    "and an indexed root_cause_node."
 )
 
 
@@ -90,61 +91,101 @@ def _ask(
     deadline: float,
     valid_nodes: set[str] | None = None,
     user_rules: str = "",
+    source_for_node: Callable[[str], str | None] | None = None,
 ) -> dict[str, Any]:
     started = time.monotonic()
     model_calls = 0
     usage: dict[str, int] = {}
+
+    def rejected(reason: str, detail: str | None = None) -> dict[str, Any]:
+        result: dict[str, Any] = {
+            "error": reason,
+            "verdict": "invalid",
+            "duration_ms": int((time.monotonic() - started) * 1000),
+            "model_calls": model_calls,
+            "usage": usage,
+        }
+        if detail:
+            result["detail"] = detail
+        return result
+
+    def parse(text: str) -> tuple[Answer | None, str | None]:
+        try:
+            answer = parse_answer(text)
+        except ValidationError as exc:
+            item = exc.errors()[0]
+            if item["type"] == "json_invalid":
+                return None, "invalid_json"
+            field = ".".join(str(part) for part in item["loc"]) or "answer"
+            return None, f"schema_error: {field}"
+        except ValueError:
+            return None, "invalid_json"
+        if valid_nodes is not None and answer.root_cause_node not in valid_nodes:
+            return None, "unknown_node"
+        return answer, None
+
+    system = SYSTEM_RULES + ("\n\nUser rules\n" + user_rules if user_rules else "")
     for attempt in range(2):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return {
-                "error": "diagnosis time budget exceeded",
-                "verdict": "invalid",
-                "model_calls": model_calls,
-                "usage": usage,
-            }
+            return rejected("provider_error", "diagnosis time budget exceeded")
         try:
             model_calls += 1
+            prompt = user + ("\n\n" + RETRY if attempt else "")
             text = complete(
                 provider,
-                SYSTEM_RULES + ("\n\nUser rules\n" + user_rules if user_rules else ""),
-                user + ("\n\n" + RETRY if attempt else ""),
+                system,
+                prompt,
                 min(timeout, remaining),
             )
             for key, count in getattr(text, "usage", {}).items():
                 usage[key] = usage.get(key, 0) + count
-            answer = parse_answer(text)
-            if valid_nodes is not None and answer.root_cause_node not in valid_nodes:
-                raise ValueError("root cause is not in context")
+            answer, reason = parse(text)
+            if answer is None:
+                if attempt:
+                    return rejected(reason or "invalid_json")
+                continue
+            source = (
+                source_for_node(answer.root_cause_node) if source_for_node is not None else None
+            )
+            if source_for_node is not None and source is None:
+                return rejected("source_unavailable", "indexed source could not be read")
+            if source is not None and source not in user:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return rejected("provider_error", "diagnosis time budget exceeded")
+                followup = (
+                    "# Source you asked about\n" + source + "\n\nAnswer again using this evidence."
+                )
+                model_calls += 1
+                revised = complete(
+                    provider,
+                    system,
+                    followup,
+                    min(timeout, remaining),
+                    history=[("user", prompt), ("assistant", text)],
+                )
+                for key, count in getattr(revised, "usage", {}).items():
+                    usage[key] = usage.get(key, 0) + count
+                answer, reason = parse(revised)
+                if answer is None:
+                    return rejected(reason or "invalid_json")
+                revised_source = (
+                    source_for_node(answer.root_cause_node) if source_for_node else None
+                )
+                if revised_source is None or (
+                    revised_source not in user and revised_source not in source
+                ):
+                    return rejected("source_unavailable", "follow-up named another unsupplied node")
             return {
                 **answer.model_dump(),
                 "duration_ms": int((time.monotonic() - started) * 1000),
                 "usage": usage,
                 "model_calls": model_calls,
             }
-        except (ValidationError, ValueError):
-            if attempt:
-                return {
-                    "error": "invalid JSON answer",
-                    "verdict": "invalid",
-                    "duration_ms": int((time.monotonic() - started) * 1000),
-                    "model_calls": model_calls,
-                    "usage": usage,
-                }
         except LlmError as exc:
-            return {
-                "error": str(exc),
-                "verdict": "invalid",
-                "duration_ms": int((time.monotonic() - started) * 1000),
-                "model_calls": model_calls,
-                "usage": usage,
-            }
-    return {
-        "error": "invalid JSON answer",
-        "verdict": "invalid",
-        "model_calls": model_calls,
-        "usage": usage,
-    }
+            return rejected("provider_error", str(exc))
+    return rejected("invalid_json")
 
 
 def _changed_lines(patch: str) -> int:
@@ -175,6 +216,7 @@ def diagnose(
     *,
     diagnosis_id: str | None = None,
     keep_work: bool = False,
+    problem_id: str | None = None,
 ) -> dict[str, Any]:
     """Run the consensus protocol synchronously and persist its redacted evidence."""
     started = time.monotonic()
@@ -190,8 +232,18 @@ def diagnose(
     directory = state / "diagnosis" / identifier
     directory.mkdir(parents=True, exist_ok=False)
     hidden = secrets(config)
-    failure_ids = sorted(str(item["test_id"]) for item in current_test_state(state).failures)
-    context = redact(build_context(root, state, config.max_context_chars), hidden)[
+    if problem_id is None:
+        failure_ids = sorted(str(item["test_id"]) for item in current_test_state(state).failures)
+    else:
+        from encomm_synapse.problems import problems
+
+        selected_problem = next(
+            (item for item in problems(state, root) if item["id"] == problem_id), None
+        )
+        if selected_problem is None:
+            raise ValueError("unknown problem")
+        failure_ids = sorted(str(item["test_id"]) for item in selected_problem["tests"])
+    context = redact(build_context(root, state, config.max_context_chars, problem_id), hidden)[
         : config.max_context_chars
     ]
     (directory / "context.md").write_text(context, encoding="utf-8", newline="\n")
@@ -213,7 +265,13 @@ def diagnose(
         },
     )
     with Store(db_path(state)) as store:
-        valid_nodes = {node.id for node in store.nodes() if node.id in context}
+        indexed_nodes = {node.id: node for node in store.nodes()}
+    valid_nodes = set(indexed_nodes)
+
+    def requested_source(node_id: str) -> str | None:
+        node = indexed_nodes.get(node_id)
+        source = node_source(root, node) if node is not None else None
+        return redact(source, hidden)[:12000] if source is not None else None
 
     def verify(record: dict[str, Any], role: str, round_number: int) -> dict[str, Any]:
         record = _sanitize(record, hidden)
@@ -230,10 +288,10 @@ def diagnose(
         )
         record = _sanitize(record, hidden)
         node = record.get("root_cause_node")
-        if "error" not in record and (node not in valid_nodes or node not in context):
+        if "error" not in record and node not in valid_nodes:
             record.update(
                 {
-                    "error": "root_cause_node is not an indexed node in the context",
+                    "error": "unknown_node",
                     "verdict": "invalid",
                 }
             )
@@ -254,6 +312,7 @@ def diagnose(
                     timeout=min(config.timeout_s, remaining),
                     keep_work=keep_work,
                     secret_values=tuple(hidden),
+                    failure_ids=set(failure_ids) if problem_id is not None else None,
                     **({"edits": record["edits"]} if record.get("edits") is not None else {}),
                 )
             record["patch"] = ""
@@ -290,6 +349,7 @@ def diagnose(
                     deadline,
                     valid_nodes,
                     config.rules,
+                    requested_source,
                 )
                 for role in role_names
             }
@@ -397,6 +457,7 @@ def diagnose(
             "patch_path": str(directory / "winner.patch") if patch else None,
             "patch_changed_lines": _changed_lines(patch),
             "failure_ids": failure_ids,
+            "problem_id": problem_id,
             "answers": history,
             "duration_ms": int((time.monotonic() - started) * 1000),
         },

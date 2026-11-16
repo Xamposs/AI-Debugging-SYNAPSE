@@ -226,7 +226,7 @@ def run_adapters(
                     failures.append(payload)
                     import json
 
-                    details[test_id] = json.dumps(payload)
+                    details[test_id] = json.dumps({**payload, "text": case.text})
                     runner._append("test.result", payload)
                 _ingest(working, state, trace, cases, run_id, details)
     totals = _totals(all_cases)

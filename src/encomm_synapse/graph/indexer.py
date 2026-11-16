@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import os
+import sqlite3
 import subprocess
 import time
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -333,17 +335,38 @@ def _classify_changes(
         qualnames.update({node_id: node.qualname for node_id, node in after.items()})
         for node_id in sorted(added):
             changes.append(
-                NodeChange(id=node_id, change="added", kind=after[node_id].kind, path=path)
+                NodeChange(
+                    id=node_id,
+                    change="added",
+                    kind=after[node_id].kind,
+                    path=path,
+                    after_lines=(after[node_id].start_line, after[node_id].end_line),
+                )
             )
         for node_id in sorted(removed):
             changes.append(
-                NodeChange(id=node_id, change="removed", kind=before[node_id].kind, path=path)
+                NodeChange(
+                    id=node_id,
+                    change="removed",
+                    kind=before[node_id].kind,
+                    path=path,
+                    before_lines=(before[node_id].start_line, before[node_id].end_line),
+                )
             )
         for node_id in sorted(modified):
             node = after[node_id]
             if _has_dirty_descendant(node, qualnames, dirty):
                 continue
-            changes.append(NodeChange(id=node_id, change="modified", kind=node.kind, path=path))
+            changes.append(
+                NodeChange(
+                    id=node_id,
+                    change="modified",
+                    kind=node.kind,
+                    path=path,
+                    before_lines=(before[node_id].start_line, before[node_id].end_line),
+                    after_lines=(node.start_line, node.end_line),
+                )
+            )
     changes.sort(key=lambda change: (change.id, change.change))
     return changes
 
@@ -351,9 +374,13 @@ def _classify_changes(
 class Indexer:
     """Builds the static graph of ``root`` into the SQLite store in ``state_dir``."""
 
-    def __init__(self, root: Path, state_dir: Path) -> None:
+    def __init__(self, root: Path, state_dir: Path, lock_timeout: float = 30.0) -> None:
         self.root = root
         self.state_dir = state_dir
+        self.lock_timeout = lock_timeout
+        self.last_index_seq: int | None = None
+        self.was_cold = False
+        self.on_indexed: Callable[[list[NodeChange], int | None], None] | None = None
 
     def index(self) -> IndexSummary:
         """Index ``root`` and return the summary; emits only ``graph.indexed``."""
@@ -404,9 +431,28 @@ class Indexer:
 
     def index_with_changes(self) -> tuple[IndexSummary, list[NodeChange]]:
         """Index ``root`` and return the summary plus node-level changes."""
+        if self.state_dir.resolve().is_relative_to(self.root.resolve()):
+            raise ValueError("index state directory must be outside the target")
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        connection = sqlite3.connect(self.state_dir / "index-lock.db", timeout=self.lock_timeout)
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            summary, changes = self._index_with_changes()
+            if self.on_indexed is not None:
+                self.on_indexed(changes, self.last_index_seq)
+            return summary, changes
+        finally:
+            connection.close()
+
+    def _index_with_changes(self) -> tuple[IndexSummary, list[NodeChange]]:
+        from encomm_synapse.live.snapshots import prune_blobs, save_versions, text_blob
+
         started = time.perf_counter()
         with Store(db_path(self.state_dir)) as store:
+            self.was_cold = store.count_nodes() == 0
             existing = {record.path: record for record in store.files()}
+            versions = {path: sha for _, path, sha in store.file_versions()}
+            snapshot_contents: dict[str, bytes | None] = {}
             candidates = _discover(self.root)
             registry = languages.LanguageRegistry()
 
@@ -439,7 +485,13 @@ class Indexer:
                         existing.pop(rel)
                         removed_files += 1
                         changed.add(rel)
+                        if not path.exists():
+                            snapshot_contents[rel] = None
                     continue
+
+                digest = hashlib.sha256(data).hexdigest()
+                if text_blob(data) and (rel not in versions or versions[rel] != digest):
+                    snapshot_contents[rel] = data
 
                 lang = languages.detect_language(str(path))
                 plan = registry.plan(lang, len(data)) if lang is not None else None
@@ -459,7 +511,6 @@ class Indexer:
                         changed.add(rel)
                     continue
 
-                digest = hashlib.sha256(data).hexdigest()
                 record = existing.get(rel)
                 if record is not None and record.sha256 == digest:
                     continue
@@ -490,6 +541,11 @@ class Indexer:
                 store.remove_file(rel)
                 removed_files += 1
                 changed.add(rel)
+                snapshot_contents[rel] = None
+
+            for rel, sha in versions.items():
+                if sha is not None and rel not in seen:
+                    snapshot_contents[rel] = None
 
             changes: list[NodeChange] = []
             if before_nodes is not None and before_hashes is not None:
@@ -521,6 +577,10 @@ class Indexer:
                 {"language": lang, "files": count} for lang, count in sorted(missing_counts.items())
             ]
             payload["changed_files"] = sorted(changed)
-            store.append_event("graph.indexed", payload)
+            event = store.append_event("graph.indexed", payload)
+            save_versions(self.state_dir, store, event.seq, snapshot_contents)
+            self.last_index_seq = event.seq
+
+        prune_blobs(self.state_dir)
 
         return summary, changes

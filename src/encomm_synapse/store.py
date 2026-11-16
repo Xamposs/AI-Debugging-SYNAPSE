@@ -102,6 +102,25 @@ CREATE TABLE IF NOT EXISTS test_status (
     finished_at TEXT NOT NULL,
     detail TEXT
 );
+
+CREATE TABLE IF NOT EXISTS file_versions (
+    seq INTEGER NOT NULL,
+    path TEXT NOT NULL,
+    blob_sha TEXT,
+    PRIMARY KEY (seq, path)
+);
+CREATE INDEX IF NOT EXISTS file_versions_path ON file_versions(path, seq);
+
+CREATE TABLE IF NOT EXISTS test_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    seq INTEGER NOT NULL,
+    test_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    detail TEXT,
+    rerun INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS test_history_test ON test_history(test_id, id);
 """
 
 
@@ -466,12 +485,27 @@ class Store:
             payload=json.loads(row["payload"]),
         )
 
+    def event(self, seq: int) -> Event | None:
+        """Return the event at an exact sequence, if present."""
+        row = (
+            self._db()
+            .execute("SELECT seq, ts, type, payload FROM events WHERE seq = ?", (seq,))
+            .fetchone()
+        )
+        if row is None:
+            return None
+        return Event(
+            seq=row["seq"], ts=row["ts"], type=row["type"], payload=json.loads(row["payload"])
+        )
+
     def latest_seq(self) -> int:
         """Return the sequence number of the newest event (0 when the log is empty)."""
         row = self._db().execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()
         return int(row[0])
 
-    def append_event(self, type: str, payload: dict[str, Any]) -> Event:
+    def append_event(
+        self, type: str, payload: dict[str, Any], *, relink_file_versions_from: int | None = None
+    ) -> Event:
         ts = datetime.now(UTC).isoformat()
         conn = self._db()
         cursor = conn.execute(
@@ -481,8 +515,43 @@ class Store:
         seq = cursor.lastrowid
         if seq is None:
             raise RuntimeError("SQLite did not assign an event sequence number")
+        if relink_file_versions_from is not None:
+            conn.execute(
+                "UPDATE file_versions SET seq = ? WHERE seq = ?",
+                (seq, relink_file_versions_from),
+            )
         conn.commit()
         return Event(seq=seq, ts=ts, type=type, payload=payload)
+
+    def file_versions(self) -> list[tuple[int, str, str | None]]:
+        """Return snapshot references in event order."""
+        rows = self._db().execute(
+            "SELECT seq, path, blob_sha FROM file_versions ORDER BY seq, path"
+        )
+        return [(int(row[0]), str(row[1]), row[2]) for row in rows]
+
+    def add_file_versions(self, seq: int, versions: Mapping[str, str | None]) -> None:
+        """Attach snapshots to an existing event without changing the event log."""
+        self._db().executemany(
+            "INSERT INTO file_versions (seq, path, blob_sha) VALUES (?, ?, ?)",
+            [(seq, path, sha) for path, sha in sorted(versions.items())],
+        )
+        self._db().commit()
+
+    def last_check_seq(self) -> int:
+        """Return the last successfully checked event sequence."""
+        row = self._db().execute("SELECT value FROM meta WHERE key = 'last_check_seq'").fetchone()
+        return int(row[0]) if row is not None else 0
+
+    def advance_check_seq(self, seq: int) -> None:
+        """Advance the cursor atomically, never discarding a newer check's cursor."""
+        self._db().execute(
+            "INSERT INTO meta (key, value) VALUES ('last_check_seq', ?)"
+            " ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+            " WHERE CAST(excluded.value AS INTEGER) > CAST(meta.value AS INTEGER)",
+            (str(seq),),
+        )
+        self._db().commit()
 
     # -- test coverage and status ---------------------------------------
 
@@ -521,20 +590,50 @@ class Store:
 
     def set_test_statuses(self, rows: Iterable[tuple[str, str, str, str, str | None]]) -> None:
         """Upsert ``(test_id, status, run_id, finished_at, detail)`` rows in one transaction."""
+        data = list(rows)
         self._db().executemany(
             "INSERT INTO test_status (test_id, status, run_id, finished_at, detail)"
             " VALUES (?, ?, ?, ?, ?)"
             " ON CONFLICT(test_id) DO UPDATE SET status = excluded.status,"
             " run_id = excluded.run_id, finished_at = excluded.finished_at,"
             " detail = excluded.detail",
-            list(rows),
+            data,
+        )
+        self._db().executemany(
+            "INSERT INTO test_history (seq, test_id, status, run_id, detail)"
+            " VALUES (?, ?, ?, ?, ?)",
+            [
+                (self.latest_seq(), test_id, status, run_id, detail)
+                for test_id, status, run_id, _, detail in data
+            ],
         )
         self._db().commit()
+
+    def add_rerun_history(self, run_id: str, statuses: Mapping[str, str]) -> None:
+        """Record the rerun without replacing the original current failure."""
+        seq = self.latest_seq()
+        self._db().executemany(
+            "INSERT INTO test_history (seq, test_id, status, run_id, rerun) VALUES (?, ?, ?, ?, 1)",
+            [(seq, test_id, status, run_id) for test_id, status in sorted(statuses.items())],
+        )
+        self._db().commit()
+
+    def test_history(self) -> list[dict[str, Any]]:
+        """Return per-test observations, including reruns, in observation order."""
+        rows = self._db().execute(
+            "SELECT seq, test_id, status, run_id, detail, rerun FROM test_history ORDER BY id"
+        )
+        return [dict(row) for row in rows]
 
     def test_statuses(self) -> dict[str, str]:
         """Return test id -> latest status."""
         rows = self._db().execute("SELECT test_id, status FROM test_status")
         return {row["test_id"]: row["status"] for row in rows}
+
+    def test_run_ids(self) -> dict[str, str]:
+        """Return the run associated with each currently stored test status."""
+        rows = self._db().execute("SELECT test_id, run_id FROM test_status")
+        return {row["test_id"]: row["run_id"] for row in rows}
 
     def test_statuses_for_run(self, run_id: str) -> dict[str, str]:
         """Return only test results produced by a particular run."""

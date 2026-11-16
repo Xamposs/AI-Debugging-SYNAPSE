@@ -133,6 +133,7 @@ def _verify_patch(
     keep_work: bool = False,
     secret_values: tuple[str, ...] = (),
     edits: list[dict[str, str]] | None = None,
+    failure_ids: set[str] | None = None,
     timings: dict[str, int],
 ) -> dict[str, Any]:
     """Return a verdict backed by selected tests, never applying a patch to the target."""
@@ -242,7 +243,8 @@ def _verify_patch(
             return {"verdict": "does_not_apply", "output": str(exc)}
         artifact = {"patch": canonical, "apply_strategy": strategy}
         changed = [node.id for node in nodes if node.path in paths and node.kind != "file"]
-        failing = {str(item["test_id"]) for item in current_test_state(state).failures}
+        all_failing = {str(item["test_id"]) for item in current_test_state(state).failures}
+        failing = all_failing if failure_ids is None else all_failing & failure_ids
         selected = sorted(failing | set(select_tests(state, changed).test_ids))
         if not failing or not selected:
             return {
@@ -306,7 +308,7 @@ def _verify_patch(
         fixed = {test_id for test_id in failing if after.get(test_id) == "passed"}
         if regressions:
             verdict = "regressed"
-        elif fixed == failing and not bad:
+        elif fixed == failing and not (bad - all_failing):
             verdict = "fixed"
         elif fixed:
             verdict = "partial"
@@ -352,6 +354,7 @@ def verify_patch(
     keep_work: bool = False,
     secret_values: tuple[str, ...] = (),
     edits: list[dict[str, str]] | None = None,
+    failure_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     """Return a verdict and timings for a patch tested only in a work copy."""
     timings = {"copy_ms": 0, "index_ms": 0, "tests_ms": 0}
@@ -367,6 +370,7 @@ def verify_patch(
             keep_work=keep_work,
             secret_values=secret_values,
             edits=edits,
+            failure_ids=failure_ids,
             timings=timings,
         )
     except (OSError, sqlite3.Error, subprocess.SubprocessError, ValueError) as exc:

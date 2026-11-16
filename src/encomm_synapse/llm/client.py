@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import urllib.error
 import urllib.request
+from collections.abc import Sequence
 from typing import Any
 
 from encomm_synapse.llm.config import Provider, redact
@@ -30,17 +31,28 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def complete(provider: Provider, system: str, user: str, timeout: float) -> str:
+def complete(
+    provider: Provider,
+    system: str,
+    user: str,
+    timeout: float,
+    *,
+    history: Sequence[tuple[str, str]] = (),
+) -> str:
     """Send one request; redirects are refused to keep credentials at the configured endpoint."""
     key = provider.key()
     headers = {"content-type": "application/json", **provider.headers}
+    if any(role not in {"user", "assistant"} for role, _ in history):
+        raise ValueError("invalid conversation role")
+    messages = [{"role": role, "content": content} for role, content in history]
+    messages.append({"role": "user", "content": user})
     if provider.kind == "openai":
         endpoint = provider.base_url + "/chat/completions"
         if key:
             headers["Authorization"] = "Bearer " + key
         body: dict[str, Any] = {
             "model": provider.model,
-            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+            "messages": [{"role": "system", "content": system}, *messages],
             "temperature": 0,
         }
         if provider.max_tokens is not None:
@@ -54,7 +66,7 @@ def complete(provider: Provider, system: str, user: str, timeout: float) -> str:
             "model": provider.model,
             "max_tokens": provider.max_tokens or 8192,
             "system": system,
-            "messages": [{"role": "user", "content": user}],
+            "messages": messages,
         }
     values = [value for value in [key, *provider.headers.values()] if value]
     try:

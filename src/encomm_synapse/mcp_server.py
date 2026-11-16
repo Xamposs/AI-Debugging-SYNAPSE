@@ -250,7 +250,7 @@ def _run_tests(root: Path, state_dir: Path, selection: list[str] | None) -> dict
     }
 
 
-def create_mcp_server(root: Path, state_dir: Path) -> MCPServer[Any]:
+def create_mcp_server(root: Path, state_dir: Path, *, enable_gate: bool = False) -> MCPServer[Any]:
     """Build the MCP server that answers questions about ``root`` from ``state_dir``."""
     target = root.resolve()
     server: MCPServer[Any] = MCPServer("synapse", instructions=INSTRUCTIONS)
@@ -378,5 +378,21 @@ def create_mcp_server(root: Path, state_dir: Path) -> MCPServer[Any]:
     if configured:
         server.tool()(synapse_diagnose)
         server.tool()(synapse_diagnosis)
+
+    if enable_gate:
+
+        @server.tool()
+        def synapse_check(since_seq: int | None = None) -> dict[str, Any]:
+            """Check the tests affected by changes since a sequence or the last check."""
+            from encomm_synapse.check import check
+
+            return check(target, state_dir, since_seq)
+
+        @server.tool()
+        def synapse_problems() -> dict[str, Any]:
+            """List current non-flaky problems and their culprit changes."""
+            from encomm_synapse.problems import problems
+
+            return {"problems": problems(state_dir, target)}
 
     return server
