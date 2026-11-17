@@ -11,6 +11,11 @@ const presets = {
   "Groq": ["openai", "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile"],
   "Mistral": ["openai", "https://api.mistral.ai/v1", "mistral-small-latest"],
   "xAI": ["openai", "https://api.x.ai/v1", "grok-3-mini"],
+  "Z.AI GLM Coding Plan": ["openai", "https://api.z.ai/api/coding/paas/v4", "glm-5"],
+  "ChatGPT / Codex subscription": ["cli", "", "gpt-5.6-terra", "codex"],
+  "Claude subscription": ["cli", "", "sonnet", "claude"],
+  "Gemini subscription": ["cli", "", "gemini-2.5-flash", "gemini"],
+  "Qwen subscription": ["cli", "", "qwen3-coder-plus", "qwen"],
   "Local (Ollama / LM Studio)": ["openai", "http://127.0.0.1:11434/v1", ""],
 };
 const localName = "Local (Ollama / LM Studio)";
@@ -18,6 +23,8 @@ let llmConfig = null;
 let selectedProvider = "";
 let editingName = "";
 let localChoices = [];
+let accountPoll = null;
+let accountCopy = "";
 
 async function llmRequest(url, options) {
   const response = await fetch(url, options);
@@ -33,6 +40,7 @@ function providerDraft() {
   if (!headers || Array.isArray(headers) || typeof headers !== "object") throw new Error("Extra headers must be a JSON object.");
   return {
     kind: llmField("kind").value, base_url: llmField("url").value,
+    cli: llmField("kind").value === "cli" ? presets[selectedProvider][3] : null,
     model: llmField("model").value.trim() || "discovery",
     api_key: llmField("key").value || null, api_key_env: llmField("key-env").value || null,
     headers, max_tokens: llmField("max-tokens").value ? Number(llmField("max-tokens").value) : null,
@@ -62,9 +70,15 @@ async function chooseProvider(name, savedName = "") {
   localChoices = [];
   const preset = presets[name] || presets.OpenAI;
   const saved = savedName ? llmConfig.providers[savedName] : null;
+  if (accountPoll) clearTimeout(accountPoll);
+  accountPoll = null;
   llmField("editor").hidden = false;
   llmField("provider-title").textContent = savedName ? `Edit ${savedName}` : name;
-  llmField("key-label").hidden = name === localName;
+  llmField("key-label").hidden = name === localName || preset[0] === "cli";
+  llmField("account").hidden = preset[0] !== "cli";
+  llmField("account-status").textContent = "";
+  llmField("account-open").hidden = true;
+  llmField("account-copy").hidden = true;
   llmField("models-load").textContent = name === localName ? "Find local models" : "List models";
   llmField("kind").value = saved?.kind || preset[0];
   llmField("url").value = saved?.base_url || preset[1];
@@ -75,9 +89,45 @@ async function chooseProvider(name, savedName = "") {
   llmField("model").value = saved?.model || preset[2];
   setChoices(llmField("model").value ? [llmField("model").value] : [], llmField("model").value);
   llmStatus.textContent = "";
+  if (preset[0] === "cli") setChoices([preset[2]], preset[2]);
   // The Local card itself explicitly says Find local models; opening this page does not probe.
   if (name === localName && !savedName) await findModels();
 }
+
+async function accountStatus() {
+  const preset = presets[selectedProvider]?.[3];
+  if (!preset) return null;
+  const result = await llmRequest(`api/llm/cli/${preset}`);
+  llmField("account-status").textContent = !result.installed ? `Install ${preset}: ${result.install}` : result.connected === true ? (result.identity ? `Connected as ${result.identity}` : "Connected") : result.connected === false ? "Not signed in" : result.message;
+  accountCopy = result.code || (!result.installed ? result.install : "");
+  llmField("account-copy").hidden = !accountCopy;
+  if (result.code) llmField("account-status").textContent += ` · Code: ${result.code}`;
+  const open = llmField("account-open"); open.hidden = !result.url;
+  if (result.url) open.href = result.url;
+  return result;
+}
+llmField("account-copy").addEventListener("click", () => navigator.clipboard.writeText(accountCopy));
+llmField("connect").addEventListener("click", async () => {
+  try {
+    let current = await accountStatus();
+    if (!current || !current.installed || current.connected) return;
+    const preset = presets[selectedProvider][3];
+    current = await llmRequest(`api/llm/cli/${preset}/login`, {method: "POST"});
+    if (!current.started) { llmField("account-status").textContent = current.message; return; }
+    const until = Date.now() + 600000;
+    if (accountPoll) clearTimeout(accountPoll);
+    const poll = async () => {
+      try {
+        if (presets[selectedProvider]?.[3] !== preset) return;
+        const latest = await accountStatus();
+        if (!latest || latest.connected || !latest.running || Date.now() >= until) { accountPoll = null; return; }
+        accountPoll = setTimeout(poll, 3000);
+      } catch (error) { accountPoll = null; llmField("account-status").textContent = error.message; }
+    };
+    accountPoll = setTimeout(poll, 3000);
+    await accountStatus();
+  } catch (error) { llmField("account-status").textContent = error.message; }
+});
 
 async function findModels() {
   llmStatus.textContent = selectedProvider === localName ? "Finding local models…" : "Listing models…";
@@ -127,21 +177,43 @@ const modeText = {
 function explainMode() { llmField("mode-explanation").textContent = modeText[llmField("mode").value]; }
 llmField("mode").addEventListener("change", explainMode);
 
+function providerGroup(provider) {
+  if (provider.cli) return provider.cli;
+  const preset = Object.keys(presets).find((key) => presets[key][1] && presets[key][1] === provider.base_url);
+  if (preset) return preset;
+  try { return new URL(provider.base_url).host || provider.kind; } catch (error) { return provider.kind; }
+}
+
 function llmRender() {
   const list = llmField("providers");
   list.replaceChildren();
+  const query = llmField("search").value.trim().toLowerCase();
+  const grouped = new Map();
   for (const [name, provider] of Object.entries(llmConfig.providers)) {
+    if (query && !`${name} ${provider.model}`.toLowerCase().includes(query)) continue;
+    const group = providerGroup(provider);
+    if (!grouped.has(group)) grouped.set(group, []);
+    grouped.get(group).push([name, provider]);
+  }
+  for (const [group, providers] of grouped) {
+    const heading = document.createElement("h4"); heading.textContent = group; list.append(heading);
+    for (const [name, provider] of providers) {
     const row = document.createElement("p");
     row.append(document.createTextNode(`${name} `));
     for (const [label, action] of [
+      [llmConfig.favorites.includes(name) ? "★" : "☆", async () => {
+        llmConfig.favorites = llmConfig.favorites.includes(name) ? llmConfig.favorites.filter((item) => item !== name) : [...llmConfig.favorites, name];
+        await llmSave();
+      }],
       ["Test", async () => {
         llmStatus.textContent = `Testing ${name}…`;
         const result = await llmRequest(`api/llm/test/${encodeURIComponent(name)}`, {method: "POST"});
         llmStatus.textContent = result.ok ? `Connected in ${result.latency_ms} ms.` : result.error;
       }],
-      ["Edit", () => chooseProvider(Object.keys(presets).find((key) => presets[key][1] === provider.base_url) || (provider.base_url.startsWith("http://127.0.0.1:") ? localName : "OpenAI"), name)],
+      ["Edit", () => chooseProvider(Object.keys(presets).find((key) => provider.kind === "cli" ? presets[key][3] === provider.cli : presets[key][1] === provider.base_url) || (provider.base_url.startsWith("http://127.0.0.1:") ? localName : "OpenAI"), name)],
       ["Remove", async () => {
         delete llmConfig.providers[name];
+        llmConfig.favorites = llmConfig.favorites.filter((item) => item !== name);
         for (const role of ["a", "b", "arbiter"]) if (llmConfig.roles[role] === name) llmConfig.roles[role] = null;
         if (!llmConfig.roles.a) { llmConfig.roles.b = null; llmConfig.roles.arbiter = null; }
         if (!llmConfig.roles.b) llmConfig.roles.arbiter = null;
@@ -153,6 +225,7 @@ function llmRender() {
       row.append(button);
     }
     list.append(row);
+    }
   }
   for (const role of ["a", "b", "arbiter"]) {
     const select = llmField(`role-${role}`); select.replaceChildren(new Option("None", ""));
@@ -165,6 +238,7 @@ function llmRender() {
   llmField("rounds").value = llmConfig.max_rounds;
   llmField("auto").checked = llmConfig.auto_diagnose;
 }
+llmField("search").addEventListener("input", () => { if (llmConfig) llmRender(); });
 
 for (const name of Object.keys(presets)) {
   const button = document.createElement("button"); button.type = "button"; button.className = "model-card";

@@ -30,6 +30,8 @@ const crumbsBox = document.getElementById("browser-crumbs");
 const rootsBox = document.getElementById("roots");
 const statusLine = document.getElementById("dialog-status");
 const upButton = document.getElementById("browser-up");
+const addAnyway = document.getElementById("add-anyway");
+let confirmationPath = null;
 
 // ---------------------------------------------------------------------------
 // helpers
@@ -62,7 +64,8 @@ async function api(url, options) {
   }
   if (!response.ok) {
     const detail = body && body.detail ? String(body.detail) : `HTTP ${response.status}`;
-    throw new Error(detail);
+    const error = new Error(detail); error.confirmable = Boolean(body.confirmable);
+    throw error;
   }
   return body;
 }
@@ -115,11 +118,20 @@ function projectCard(project) {
   if (project.error) pill.title = project.error;
   row.append(pill);
   card.append(row);
+  if (project.status === "error" && project.error) card.append(element("p", "project-error", project.error));
 
   const actions = element("div", "actions");
   const open = element("a", "btn primary", "Open");
   open.href = `#/p/${encodeURIComponent(project.id)}`;
   actions.append(open);
+  if (project.status === "error") {
+    const retry = element("button", "btn", "Retry"); retry.type = "button";
+    retry.addEventListener("click", async () => {
+      try { await api(`api/projects/${encodeURIComponent(project.id)}/retry`, {method: "POST"}); await refreshProjects(); }
+      catch (error) { showError(`Could not retry ${project.name}: ${error.message}`); }
+    });
+    actions.append(retry);
+  }
   const remove = element("button", "btn danger", "Remove");
   remove.type = "button";
   remove.addEventListener("click", () => removeProject(project));
@@ -273,6 +285,7 @@ function renderFolders() {
     row.title = dir.path;
     row.append(element("span", "folder-icon", "▸"));
     row.append(element("span", "name", dir.name));
+    if (dir.is_project) { const marker = element("span", "git-badge", "◆ project"); marker.title = "Looks like a project"; row.append(marker); }
     if (dir.is_git) row.append(element("span", "git-badge", "git"));
     row.addEventListener("dblclick", () => browse(dir.path));
     folderList.append(row);
@@ -280,10 +293,12 @@ function renderFolders() {
 }
 
 async function browse(path) {
+  confirmationPath = null; addAnyway.hidden = true;
   setStatus("Reading folder…");
   try {
     const listing = await api(`api/fs/list?path=${encodeURIComponent(path)}`);
     state.browser = listing;
+    try { localStorage.setItem("synapse-last-folder", listing.path); } catch (error) { /* optional */ }
     pathInput.value = listing.path;
     renderCrumbs();
     renderFolders();
@@ -308,41 +323,63 @@ async function loadRoots() {
   }
 }
 
-function openDialog() {
+async function openDialog(initialPath) {
   state.pending = null;
+  confirmationPath = null; addAnyway.hidden = true;
   pathInput.value = "";
   setStatus("Browse or paste a path");
   dialog.showModal();
-  loadRoots().then(() => {
-    const home = state.roots.find((root) => root.label === "Home") || state.roots[0];
-    if (home) browse(home.path);
-  });
+  await loadRoots();
+  let last = "";
+  try { last = localStorage.getItem("synapse-last-folder") || ""; } catch (error) { /* optional */ }
+  const preferred = state.roots.find((root) => root.label === "Desktop") || state.roots.find((root) => root.label === "Documents") || state.roots[0];
+  const start = typeof initialPath === "string" ? initialPath : (last || preferred?.path);
+  if (start) await browse(start);
 }
 
 // ---------------------------------------------------------------------------
 // adding and indexing
 // ---------------------------------------------------------------------------
 
-async function addProject(path) {
+async function addProject(path, confirmed = false) {
   const target = (path || "").trim();
   if (!target) {
     setStatus("Paste a folder path or pick one below", true);
     return;
   }
+  confirmationPath = null; addAnyway.hidden = true;
   setStatus("Adding…");
   try {
     const result = await api("api/projects", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ path: target }),
+      body: JSON.stringify({ path: target, confirmed }),
     });
     state.pending = result.id;
     await refreshProjects();
     pollPending();
   } catch (error) {
     setStatus(error.message, true);
+    confirmationPath = error.confirmable ? target : null;
+    addAnyway.hidden = !confirmationPath;
   }
 }
+
+addAnyway.addEventListener("click", () => { if (confirmationPath) addProject(confirmationPath, true); });
+pathInput.addEventListener("input", () => { confirmationPath = null; addAnyway.hidden = true; });
+
+window.addEventListener("DOMContentLoaded", async () => {
+  if (new URLSearchParams(location.search).get("picker") !== "home") return;
+  await loadRoots();
+  const home = state.roots.find((root) => root.label === "Home");
+  if (!home) return;
+  await openDialog(home.path);
+  try {
+    const check = await api(`api/fs/check?path=${encodeURIComponent(home.path)}`);
+    setStatus(check.message, check.warning);
+    if (check.confirmable) { confirmationPath = home.path; addAnyway.hidden = false; }
+  } catch (error) { setStatus(error.message, true); }
+});
 
 function startPolling(projectId) {
   clearInterval(state.pollTimer);

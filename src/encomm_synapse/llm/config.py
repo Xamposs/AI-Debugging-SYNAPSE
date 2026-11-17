@@ -18,11 +18,12 @@ MASK = "••••"
 
 
 class Provider(BaseModel):
-    """One explicitly configured HTTP endpoint."""
+    """One explicitly configured HTTP endpoint or official subscription CLI."""
 
     model_config = ConfigDict(extra="forbid")
-    kind: Literal["openai", "anthropic"]
+    kind: Literal["openai", "anthropic", "cli"]
     base_url: str
+    cli: Literal["codex", "claude", "gemini", "qwen"] | None = None
     model: str = Field(min_length=1)
     api_key: str | None = None
     api_key_env: str | None = None
@@ -32,12 +33,31 @@ class Provider(BaseModel):
     @field_validator("base_url")
     @classmethod
     def check_url(cls, value: str) -> str:
+        if not value:
+            return value
         parsed = urlsplit(value)
         if parsed.scheme not in {"http", "https"} or not parsed.hostname:
             raise ValueError("base_url must be an HTTP(S) URL")
         if parsed.username or parsed.password or parsed.query or parsed.fragment:
             raise ValueError("base_url must not contain credentials, a query or fragment")
         return value.rstrip("/")
+
+    @model_validator(mode="after")
+    def check_transport(self) -> Provider:
+        if self.kind == "cli":
+            if (
+                self.cli is None
+                or self.base_url
+                or self.api_key
+                or self.api_key_env
+                or self.headers
+            ):
+                raise ValueError(
+                    "CLI providers require a preset and cannot contain HTTP credentials"
+                )
+        elif not self.base_url or self.cli is not None:
+            raise ValueError("HTTP providers require an endpoint and cannot contain a CLI preset")
+        return self
 
     def key(self) -> str | None:
         """Resolve an environment key in preference to a stored literal."""
@@ -58,6 +78,7 @@ class LlmConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
     providers: dict[str, Provider] = Field(default_factory=dict)
+    favorites: list[str] = Field(default_factory=list)
     roles: Roles = Field(default_factory=Roles)
     max_rounds: int = Field(default=2, ge=0, le=10)
     timeout_s: float = Field(default=180, gt=0)
@@ -68,6 +89,8 @@ class LlmConfig(BaseModel):
 
     @model_validator(mode="after")
     def check_roles(self) -> LlmConfig:
+        if any(name not in self.providers for name in self.favorites):
+            raise ValueError("favorites refer to an unknown provider")
         for role, name in self.roles.model_dump().items():
             if name is not None and name not in self.providers:
                 raise ValueError(f"roles.{role} refers to an unknown provider")

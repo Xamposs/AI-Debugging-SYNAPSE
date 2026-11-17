@@ -8,9 +8,8 @@ import stat
 import sys
 import threading
 import time
-import traceback
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -30,10 +29,11 @@ from encomm_synapse.live import LiveIndexer
 from encomm_synapse.live.runtime import RuntimeService
 from encomm_synapse.llm.client import LlmError, complete
 from encomm_synapse.llm.config import load_config as load_llm_config
-from encomm_synapse.llm.config import merge_masks, public_config
+from encomm_synapse.llm.config import merge_masks, public_config, redact, secrets
 from encomm_synapse.llm.config import save_config as save_llm_config
 from encomm_synapse.llm.discovery import local_models, models
 from encomm_synapse.paths import db_path
+from encomm_synapse.project_safety import inspect_folder, looks_like_project
 from encomm_synapse.projects import Project, ProjectRegistry
 from encomm_synapse.server.app import WEB_DIR, create_app
 from encomm_synapse.server.hub_events import install_hub_events
@@ -51,6 +51,7 @@ class AddProjectBody(BaseModel):
     """Body of ``POST /api/projects``."""
 
     path: str
+    confirmed: bool = False
 
 
 @dataclass
@@ -131,6 +132,13 @@ def create_hub_app(
         runtime = runtimes.get(project.id)
         if runtime is None:
             runtime = _Runtime(project, config_dir / project.id)
+            error_file = runtime.state_dir / "index-error.txt"
+            try:
+                if error_file.is_file():
+                    runtime.error = error_file.read_text(encoding="utf-8")
+                    runtime.status = "error"
+            except OSError:
+                pass
             runtimes[project.id] = runtime
         return runtime
 
@@ -159,15 +167,41 @@ def create_hub_app(
                 return
             runtime.status = "indexing"
             runtime.error = None
+        root = Path(runtime.project.path).resolve()
+        if runtime.state_dir.resolve().is_relative_to(root) or root.is_relative_to(
+            config_dir.resolve()
+        ):
+            with lock:
+                runtime.status = "error"
+                runtime.error = (
+                    "SYNAPSE state is inside this project; choose a separate state directory."
+                )
+            return
         try:
             Indexer(Path(runtime.project.path), runtime.state_dir).index()
         except Exception as exc:
-            traceback.print_exc(file=sys.stderr)
+            try:
+                hidden = secrets(load_llm_config(config_dir))
+                message = redact(
+                    str(exc).splitlines()[0] if str(exc) else type(exc).__name__, hidden
+                )
+            except (OSError, ValueError):
+                message = f"Indexing failed: {type(exc).__name__}"
+            message = message[:250]
+            try:
+                runtime.state_dir.mkdir(parents=True, exist_ok=True)
+                (runtime.state_dir / "index-error.txt").write_text(
+                    message, encoding="utf-8", newline="\n"
+                )
+            except OSError:
+                pass
             with lock:
                 if not runtime.stopped:
                     runtime.status = "error"
-                    runtime.error = str(exc)
+                    runtime.error = message
             return
+        with suppress(OSError):
+            (runtime.state_dir / "index-error.txt").unlink(missing_ok=True)
         with lock:
             if runtime.stopped:
                 return
@@ -196,6 +230,14 @@ def create_hub_app(
             runtime = _runtime_for(project)
             runtime.stopped = False
             if not _is_directory(Path(project.path)):
+                continue
+            root = Path(project.path).resolve()
+            state = runtime.state_dir.resolve()
+            if state.is_relative_to(root) or root.is_relative_to(config_dir.resolve()):
+                runtime.status = "error"
+                runtime.error = (
+                    "SYNAPSE state is inside this project; choose a separate state directory."
+                )
                 continue
             _mount(project)
             _launch(project)
@@ -246,7 +288,13 @@ def create_hub_app(
         if (
             request.method in UNSAFE_METHODS
             or request.url.path.startswith(
-                ("/api/llm/local", "/api/llm/models/", "/api/hub/notifications")
+                (
+                    "/api/llm/local",
+                    "/api/llm/models/",
+                    "/api/llm/cli/",
+                    "/api/hub/notifications",
+                    "/api/fs/check",
+                )
             )
             or (
                 request.url.path.startswith("/api/projects/")
@@ -326,6 +374,7 @@ def create_hub_app(
                 "arbiter",
                 "kind",
                 "base_url",
+                "cli",
                 "model",
                 "api_key",
                 "api_key_env",
@@ -352,6 +401,22 @@ def create_hub_app(
     @app.get("/api/llm/local")
     def find_local_models() -> list[dict[str, object]]:
         return local_models()
+
+    @app.get("/api/llm/cli/{preset}")
+    def cli_status(preset: str) -> dict[str, Any]:
+        from encomm_synapse.llm.cli import INSTALL, login_status
+
+        if preset not in INSTALL:
+            raise HTTPException(status_code=404, detail="unknown CLI")
+        return login_status(preset)
+
+    @app.post("/api/llm/cli/{preset}/login")
+    def cli_login(preset: str) -> dict[str, Any]:
+        from encomm_synapse.llm.cli import INSTALL, login
+
+        if preset not in INSTALL:
+            raise HTTPException(status_code=404, detail="unknown CLI")
+        return login(preset, config_dir)
 
     @app.get("/api/llm/models/{provider_name}")
     def provider_models(provider_name: str) -> dict[str, object]:
@@ -391,7 +456,10 @@ def create_hub_app(
         provider = draft_provider(body)
         try:
             started = time.monotonic()
-            complete(provider, "Reply briefly.", "Say OK.", 20)
+            if provider.kind == "cli":
+                complete(provider, "Reply briefly.", "Say OK.", 20, state=config_dir)
+            else:
+                complete(provider, "Reply briefly.", "Say OK.", 20)
             return {"ok": True, "latency_ms": int((time.monotonic() - started) * 1000)}
         except LlmError as exc:
             return {"ok": False, "error": str(exc)}
@@ -404,7 +472,10 @@ def create_hub_app(
             if provider is None:
                 raise HTTPException(status_code=404, detail="unknown provider")
             started = time.monotonic()
-            complete(provider, "Reply briefly.", "Say OK.", config.timeout_s)
+            if provider.kind == "cli":
+                complete(provider, "Reply briefly.", "Say OK.", config.timeout_s, state=config_dir)
+            else:
+                complete(provider, "Reply briefly.", "Say OK.", config.timeout_s)
             return {"ok": True, "latency_ms": int((time.monotonic() - started) * 1000)}
         except LlmError as exc:
             return {"ok": False, "error": str(exc)}
@@ -421,7 +492,8 @@ def create_hub_app(
             symbols = 0
             indexed_at: str | None = None
             changed = 0
-            if db_path(state_dir).is_file():
+            unsafe_state = state_dir.resolve().is_relative_to(Path(project.path).resolve())
+            if not unsafe_state and db_path(state_dir).is_file():
                 with Store(db_path(state_dir)) as store:
                     files = store.count_files()
                     symbols = max(0, store.count_nodes() - files)
@@ -448,8 +520,14 @@ def create_hub_app(
     @app.post("/api/projects")
     def add_project(body: AddProjectBody) -> JSONResponse:
         try:
-            project = registry.add(Path(body.path))
-        except ValueError as exc:
+            resolved = Path(body.path).expanduser().resolve()
+            warning = inspect_folder(resolved, config_dir)
+            if warning is not None and (not warning.confirmable or not body.confirmed):
+                return JSONResponse(
+                    {"detail": warning.message, "confirmable": warning.confirmable}, status_code=409
+                )
+            project = registry.add(resolved)
+        except (OSError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         _mount(project)
@@ -461,6 +539,28 @@ def create_hub_app(
             return JSONResponse({"id": project.id, "status": "ready"}, status_code=200)
         if not indexing:
             _launch(project)
+        return JSONResponse({"id": project.id, "status": "indexing"}, status_code=202)
+
+    @app.post("/api/projects/{project_id}/retry")
+    def retry_project(project_id: str) -> JSONResponse:
+        project = registry.get(project_id)
+        if project is None:
+            raise HTTPException(status_code=404, detail="unknown project")
+        root = Path(project.path).resolve()
+        if (config_dir / project.id).resolve().is_relative_to(root) or root.is_relative_to(
+            config_dir.resolve()
+        ):
+            raise HTTPException(
+                status_code=400, detail="state directory must be outside the project"
+            )
+        _mount(project)
+        with lock:
+            runtime = _runtime_for(project)
+            if runtime.status == "indexing":
+                return JSONResponse({"id": project.id, "status": "indexing"}, status_code=202)
+            runtime.status = "indexing"
+            runtime.error = None
+        _launch(project)
         return JSONResponse({"id": project.id, "status": "indexing"}, status_code=202)
 
     @app.get("/api/projects/{project_id}/setup")
@@ -534,7 +634,20 @@ def create_hub_app(
         home = Path.home()
         push(home, "Home")
         push(home / "Desktop", "Desktop")
+        push(home / "Documents", "Documents")
         return roots
+
+    @app.get("/api/fs/check")
+    def fs_check(path: str) -> dict[str, object]:
+        try:
+            warning = inspect_folder(Path(path), config_dir)
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "message": warning.message if warning else "This folder looks like a project.",
+            "confirmable": warning.confirmable if warning else False,
+            "warning": warning is not None,
+        }
 
     @app.get("/api/fs/list")
     def fs_list(path: str) -> dict[str, Any]:
@@ -568,6 +681,7 @@ def create_hub_app(
                     "name": entry.name,
                     "path": str(entry),
                     "is_git": (entry / ".git").exists(),
+                    "is_project": looks_like_project(entry, max_entries=250),
                 }
             )
         resolved = directory.resolve()

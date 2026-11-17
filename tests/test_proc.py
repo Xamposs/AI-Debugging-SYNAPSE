@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import os
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -34,7 +34,7 @@ def test_child_options_hide_console_and_close_stdin(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(subprocess, "run", fake_run)
     proc.run(["tool"], long_job=True)
     assert calls[0]["stdin"] == subprocess.DEVNULL
-    if os.name == "nt":
+    if sys.platform == "win32":
         assert calls[0]["creationflags"] & subprocess.CREATE_NO_WINDOW
         assert calls[0]["creationflags"] & subprocess.CREATE_NEW_PROCESS_GROUP
     else:
@@ -55,8 +55,30 @@ def test_visible_browser_launch_does_not_add_no_window(monkeypatch: pytest.Monke
     monkeypatch.setattr(subprocess, "Popen", fake_popen)
     proc.popen(["browser"], visible=True)
     assert calls[0]["stdin"] == subprocess.DEVNULL
-    if os.name == "nt":
+    if sys.platform == "win32":
         assert not calls[0].get("creationflags", 0) & subprocess.CREATE_NO_WINDOW
+
+
+def test_login_terminal_is_only_available_for_explicit_visible_login(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[dict[str, Any]] = []
+
+    def fake_popen(command: list[str], **options: Any) -> Any:
+        calls.append(options)
+        return object()
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    with pytest.raises(ValueError):
+        proc.popen(["tool"], login_terminal=True)
+    if sys.platform == "win32":
+        proc.popen(["tool"], visible=True, login_terminal=True)
+        assert calls[0]["stdin"] is None
+        assert calls[0]["creationflags"] & subprocess.CREATE_NEW_CONSOLE
+        assert not calls[0]["creationflags"] & subprocess.CREATE_NO_WINDOW
+    else:
+        with pytest.raises(ValueError):
+            proc.popen(["tool"], visible=True, login_terminal=True)
 
 
 def test_benchmark_applies_patch_without_stdin(tmp_path: Path) -> None:

@@ -19,6 +19,7 @@
     </nav>
     <header class="topbar">
       <h1><span id="repo-name">repository</span> <span class="accent">map</span></h1>
+      <button class="btn" id="ai-open" type="button">AI: loading…</button>
       <div class="tests" aria-label="Test runner">
         <span class="testpill none" id="test-pill">no runner</span>
         <span class="coverage" id="test-last"></span>
@@ -33,7 +34,7 @@
         <button class="btn" id="diagnose-open" type="button">Diagnose</button>
         <button class="btn" id="runtime-open" type="button">Runtime settings</button>
         <button class="auto" id="test-auto" type="button" aria-pressed="false">Auto-run affected tests</button>
-        <span class="coverage" id="coverage">coverage 0 tests</span>
+        <span class="coverage" id="coverage">Coverage: not mapped yet (Run tests → Map tests)</span>
       </div>
       <div class="live" aria-live="polite">
         <span class="dot offline" id="live-dot" aria-hidden="true"></span>
@@ -71,19 +72,17 @@
     </div>
 
     <main id="map">
-      <canvas id="canvas" aria-label="Repository map"></canvas>
-
+      <aside class="viewer-left" id="viewer-left" aria-label="Project sidebar">
+        <nav class="sidebar-tabs" aria-label="Left sidebar">
+          <button type="button" id="sidebar-explorer" class="active" data-icon="☷" aria-pressed="true">Explorer</button>
+          <button type="button" id="sidebar-key" data-icon="◇" aria-pressed="false">Map key</button>
+          <button type="button" id="sidebar-collapse" data-icon="»" aria-expanded="true" aria-label="Collapse sidebar">«</button>
+        </nav>
       <section class="explorer-panel" id="explorer-panel">
         <div class="explorer-head"><strong>Explorer</strong><button class="btn" id="explorer-toggle" type="button" aria-expanded="true">Collapse</button></div>
         <div id="explorer-body"><input id="explorer-filter" type="search" placeholder="Filter files and symbols" aria-label="Filter files and symbols" /><div id="explorer-tree" aria-live="polite">Loading files…</div></div>
       </section>
-      <section class="source-panel" id="source-panel" hidden>
-        <div class="explorer-head"><strong id="source-title">Source</strong><button class="btn" id="source-close" type="button">×</button></div>
-        <div id="source-links"></div><div id="source-status" role="status"></div>
-        <button class="btn" id="source-previous" type="button" hidden>Load previous</button><div id="source-lines" class="source-lines"></div><button class="btn" id="source-more" type="button" hidden>Load more</button>
-      </section>
-
-      <aside class="panel left">
+      <aside class="panel left" id="map-key" hidden>
         <input
           id="search"
           type="search"
@@ -141,53 +140,85 @@
         <div class="legend"><i class="swatch-dot" style="color: #facc15"></i><span>static warning</span></div>
         <div class="legend"><i class="swatch solid" style="color: #e879f9"></i><span>runtime error</span></div>
       </aside>
-
-      <section class="feed" id="feed">
-        <button type="button" class="feed-head" id="feed-toggle" aria-expanded="true">
-          LIVE FEED <span id="feed-count">0</span>
-        </button>
-        <div class="feed-body" id="feed-body"></div>
+        <div id="sidebar-resize" class="sidebar-resize" role="separator" aria-label="Resize sidebar" aria-orientation="vertical" aria-valuemin="180" aria-valuemax="500" tabindex="0"></div>
+      </aside>
+      <section class="viewer-center" aria-label="Map and source">
+        <div class="map-stage" id="map-stage">
+          <canvas id="canvas" aria-label="Repository map"></canvas>
+      <aside class="panel detail hidden" id="detail" aria-live="polite"></aside>
+      <div class="card hidden" id="card"></div>
+      <div class="controls">
+        <button type="button" id="zoom-in" aria-label="Zoom in">+</button>
+        <button type="button" id="zoom-out" aria-label="Zoom out">−</button>
+        <button type="button" id="zoom-fit">fit</button>
+      </div>
+        </div>
+      <section class="source-panel" id="source-panel" hidden>
+        <div class="explorer-head"><strong id="source-title">Source</strong><button class="btn" id="source-close" type="button">×</button></div>
+        <div id="source-links"></div><div id="source-status" role="status"></div>
+        <button class="btn" id="source-previous" type="button" hidden>Load previous</button><div id="source-lines" class="source-lines"></div><button class="btn" id="source-more" type="button" hidden>Load more</button>
       </section>
-
+      </section>
+      <aside class="viewer-right" aria-label="Project signals">
+        <nav class="signal-tabs" aria-label="Project signals">
+          <button type="button" class="active" data-panel="failures" aria-pressed="true">Problems</button>
+          <button type="button" data-panel="suspects" aria-pressed="false">Suspects</button>
+          <button type="button" data-panel="checks" aria-pressed="false">Checks</button>
+          <button type="button" data-panel="feed" aria-pressed="false">Live feed</button>
+        </nav>
+        <div class="signal-content">
       <section class="failures" id="failures">
         <button type="button" class="feed-head" id="failures-toggle" aria-expanded="true">
           PROBLEMS <span id="failure-count">0</span>
         </button>
         <div class="failures-body" id="failures-body"></div>
       </section>
-
-      <section class="suspects" id="suspects">
+      <section class="suspects" id="suspects" hidden>
         <button type="button" class="feed-head" id="suspects-toggle" aria-expanded="true">
           SUSPECTS <span id="suspect-count">0</span>
         </button>
         <div class="suspects-body" id="suspects-body"></div>
       </section>
-
-      <aside class="panel detail hidden" id="detail" aria-live="polite"></aside>
-
-      <section class="checks" id="checks">
+      <section class="checks" id="checks" hidden>
         <button type="button" class="feed-head" id="checks-toggle" aria-expanded="false">CHECKS <span id="checks-count">0</span></button>
         <div class="checks-body" id="checks-body" hidden></div>
       </section>
-
-      <div class="card hidden" id="card"></div>
-
-      <div class="controls">
-        <button type="button" id="zoom-in" aria-label="Zoom in">+</button>
-        <button type="button" id="zoom-out" aria-label="Zoom out">−</button>
-        <button type="button" id="zoom-fit">fit</button>
-      </div>
+      <section class="feed" id="feed" hidden>
+        <button type="button" class="feed-head" id="feed-toggle" aria-expanded="true">
+          LIVE FEED <span id="feed-count">0</span>
+        </button>
+        <div class="feed-body" id="feed-body"></div>
+      </section>
+        </div>
+      </aside>
     </main>
 
     <dialog id="diagnosis-dialog" class="diagnosis-dialog">
       <div class="dialog-head"><span>DIAGNOSIS</span><button id="diagnosis-close" type="button">×</button></div>
       <div class="dialog-body" id="diagnosis-body">
         <p id="diagnosis-status">Run a diagnosis of the current failures.</p>
-        <label>Diagnosis mode <select id="diagnosis-mode"></select></label>
+        <p><span id="diagnosis-choice">Loading model choice…</span> <button class="btn" id="diagnosis-change" type="button">Change</button></p>
+        <p id="diagnosis-no-model" hidden>Add a model first. <a href="/#/models" target="_top">Models</a></p>
+        <label hidden>Diagnosis mode <select id="diagnosis-mode"></select></label>
         <p><button class="btn primary" id="diagnosis-start" type="button">Start diagnosis</button></p>
         <details><summary>Rules sent to models</summary><pre id="diagnosis-rules"></pre></details>
         <div id="diagnosis-events" aria-live="polite"></div>
         <div id="diagnosis-result"></div>
+      </div>
+    </dialog>
+
+    <dialog id="ai-dialog" class="diagnosis-dialog">
+      <div class="dialog-head"><span>PROJECT AI</span><button id="ai-close" type="button" aria-label="Close">×</button></div>
+      <div class="dialog-body llm-fields">
+        <p id="ai-default"></p>
+        <label>Models per diagnosis <select id="ai-mode"><option value="single">1</option><option value="pair">2</option><option value="pair_arbiter">2 + referee</option><option value="panel">3</option></select></label>
+        <p id="ai-explanation"></p>
+        <label>Search models <input id="ai-search" type="search" /></label>
+        <label>Model A <select id="ai-role-a"></select></label>
+        <label>Model B <select id="ai-role-b"></select></label>
+        <label>Referee / third model <select id="ai-role-arbiter"></select></label>
+        <div><button id="ai-save" class="btn primary" type="button">Save for this project</button> <button id="ai-use-default" class="btn" type="button">Use central default</button> <a href="/#/models" target="_top">Manage models</a></div>
+        <p id="ai-status" aria-live="polite"></p>
       </div>
     </dialog>
 
@@ -214,7 +245,9 @@
 
     <script src="static/app.js"></script>
     <script src="static/explorer.js"></script>
+    <script src="static/layout.js"></script>
     <script src="static/diagnosis.js"></script>
+    <script src="static/ai.js"></script>
     <script src="static/hub-notifications.js"></script>
     <script src="static/navigation.js"></script>
   </body>

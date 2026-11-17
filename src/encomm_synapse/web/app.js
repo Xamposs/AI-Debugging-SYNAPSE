@@ -1039,6 +1039,7 @@ function renderDetail(data) {
 
 async function openDetail(id) {
   state.selected = id;
+  if (window.syncExplorerSelection) window.syncExplorerSelection(id);
   detail.classList.remove("hidden");
   detail.replaceChildren(element("div", "meta", "loading…"));
   card.classList.add("hidden");
@@ -1054,6 +1055,7 @@ async function openDetail(id) {
 
 function closeDetail() {
   state.selected = null;
+  if (window.syncExplorerSelection) window.syncExplorerSelection(null);
   detail.classList.add("hidden");
   card.classList.add("hidden");
   state.dirty = true;
@@ -1334,7 +1336,9 @@ function renderTests() {
     const totals = last.totals || {};
     const failed = (totals.failed || 0) + (totals.errors || 0);
     const age = last.finished_at ? ` · ${duration(Date.now() - Date.parse(last.finished_at))} ago` : "";
-    lastText = `Last run: ${fmt(totals.tests || 0)} tests, ${fmt(failed)} failed${age}`;
+    lastText = last.cancelled
+      ? `Last run: cancelled after ${fmt(totals.tests || 0)} tests${age}`
+      : `Last run: ${fmt(totals.tests || 0)} tests, ${fmt(failed)} failed${age}`;
   }
   const progress = state.tests.progress || {};
   const count = progress.total != null ? `${fmt(progress.done || 0)} / ${fmt(progress.total)}` : `${fmt(progress.done || 0)} tests`;
@@ -1357,7 +1361,9 @@ function renderTests() {
   document.querySelector('[data-run="affected"]').classList.toggle("default", state.tests.recentChanges);
   testAuto.classList.toggle("on", state.tests.autoRun);
   testAuto.setAttribute("aria-pressed", String(state.tests.autoRun));
-  coverageLabel.textContent = `coverage ${fmt(state.tests.coverageTests)} tests`;
+  coverageLabel.textContent = state.tests.coverageTests
+    ? `Coverage: ${fmt(state.tests.coverageTests)} tests mapped`
+    : "Coverage: not mapped yet (Run tests → Map tests)";
   updateStats();
 }
 
@@ -1824,6 +1830,7 @@ canvas.addEventListener("pointerup", (event) => {
   const hit = hitTest(event.clientX - rect.left, event.clientY - rect.top);
   if (hit) {
     state.selected = hit.id;
+    if (window.syncExplorerSelection) window.syncExplorerSelection(hit.id);
     state.dirty = true;
   } else {
     closeDetail();
@@ -1854,6 +1861,7 @@ canvas.addEventListener(
 document.addEventListener("keydown", (event) => {
   if (event.key === "/" && document.activeElement !== searchInput) {
     event.preventDefault();
+    if (window.showMapKey) window.showMapKey();
     searchInput.focus();
     return;
   }

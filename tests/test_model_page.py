@@ -42,6 +42,8 @@ def test_draft_model_actions_preserve_masked_key_and_never_log_it(
         assert seen == ["secret-value", "secret-value"]
         foreign = client.post("/api/llm/models", json=draft, headers={"origin": "http://evil.test"})
         assert foreign.status_code == 403
+        foreign_status = client.get("/api/llm/cli/codex", headers={"origin": "http://evil.test"})
+        assert foreign_status.status_code == 403
         assert len(seen) == 2
         malformed = client.post("/api/llm/test", json={"provider": {"api_key": "secret-value"}})
         assert malformed.status_code == 400

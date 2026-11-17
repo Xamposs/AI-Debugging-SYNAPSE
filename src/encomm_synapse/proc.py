@@ -2,21 +2,33 @@
 
 from __future__ import annotations
 
-import os
 import subprocess
+import sys
 from collections.abc import Sequence
 from typing import Any
 
 
-def _options(options: dict[str, Any], *, long_job: bool, visible: bool) -> dict[str, Any]:
+def _options(
+    options: dict[str, Any],
+    *,
+    long_job: bool,
+    visible: bool,
+    prompt_stdin: bool = False,
+    login_terminal: bool = False,
+) -> dict[str, Any]:
     options = dict(options)
-    if options.get("stdin", subprocess.DEVNULL) != subprocess.DEVNULL:
+    if login_terminal and (not visible or prompt_stdin or sys.platform != "win32"):
+        raise ValueError("an interactive login requires a visible Windows terminal")
+    expected = None if login_terminal else subprocess.PIPE if prompt_stdin else subprocess.DEVNULL
+    if options.get("stdin", expected) != expected:
         raise ValueError("child processes must not inherit or read standard input")
     if "input" in options:
         raise ValueError("child processes must not read standard input")
-    options["stdin"] = subprocess.DEVNULL
+    options["stdin"] = expected
     flags = int(options.pop("creationflags", 0))
-    if os.name == "nt":
+    if sys.platform == "win32":
+        if login_terminal:
+            flags |= subprocess.CREATE_NEW_CONSOLE
         if not visible:
             flags |= subprocess.CREATE_NO_WINDOW
         if long_job:
@@ -29,10 +41,25 @@ def _options(options: dict[str, Any], *, long_job: bool, visible: bool) -> dict[
 
 
 def popen(
-    command: Sequence[str], *, long_job: bool = False, visible: bool = False, **options: Any
+    command: Sequence[str],
+    *,
+    long_job: bool = False,
+    visible: bool = False,
+    prompt_stdin: bool = False,
+    login_terminal: bool = False,
+    **options: Any,
 ) -> subprocess.Popen[Any]:
-    """Launch a child with a closed stdin and, on Windows, no console by default."""
-    return subprocess.Popen(command, **_options(options, long_job=long_job, visible=visible))
+    """Launch a child with closed stdin, or an explicitly requested private prompt pipe."""
+    return subprocess.Popen(
+        command,
+        **_options(
+            options,
+            long_job=long_job,
+            visible=visible,
+            prompt_stdin=prompt_stdin,
+            login_terminal=login_terminal,
+        ),
+    )
 
 
 def run(

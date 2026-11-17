@@ -8,6 +8,7 @@ import threading
 import uuid
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse, PlainTextResponse
@@ -15,6 +16,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 from encomm_synapse.diagnosis.consensus import SYSTEM_RULES, diagnose
 from encomm_synapse.diagnosis.context import project_instructions
 from encomm_synapse.llm.config import load_config, mode_options, redact, secrets, select_mode
+from encomm_synapse.llm.project_ai import ProjectAI, resolve_project_ai, save_project_ai
 from encomm_synapse.paths import db_path, default_config_dir
 from encomm_synapse.store import Store
 
@@ -55,7 +57,7 @@ class DiagnosisService:
             raise ValueError("diagnosis state directory must be outside the target")
         if (self.config_dir or default_config_dir()).resolve().is_relative_to(self.root.resolve()):
             raise ValueError("LLM configuration directory must be outside the target")
-        config = load_config(self.config_dir)
+        config, _ = resolve_project_ai(load_config(self.config_dir), self.state)
         if not config.roles.a:
             raise ValueError("roles.a must name a configured provider")
         select_mode(config, mode)
@@ -161,6 +163,68 @@ def install_diagnosis_api(app: FastAPI, service: DiagnosisService) -> None:
             raise HTTPException(status_code=404, detail="unknown diagnosis")
         return result
 
+    @app.get("/api/ai")
+    def get_ai() -> dict[str, Any]:
+        central = load_config(service.config_dir)
+        error = None
+        try:
+            config, using_default = resolve_project_ai(central, service.state)
+        except (OSError, ValueError):
+            config, using_default = central, True
+            error = "The saved project choice refers to an unavailable model. Choose models again."
+        try:
+            selected = select_mode(config)
+        except ValueError:
+            selected = None
+        hidden = secrets(central)
+        return {
+            "using_default": using_default,
+            "mode": selected,
+            "roles": {
+                role: redact(name, hidden) if name else None
+                for role, name in config.roles.model_dump().items()
+            },
+            "models": [
+                {
+                    "id": redact(name, hidden),
+                    "model": redact(provider.model, hidden),
+                    "provider": redact(
+                        (
+                            {
+                                "codex": "Codex",
+                                "claude": "Claude",
+                                "gemini": "Gemini",
+                                "qwen": "Qwen",
+                            }.get(provider.cli, provider.cli)
+                            if provider.cli
+                            else (urlsplit(provider.base_url).hostname or provider.kind)
+                        ),
+                        hidden,
+                    ),
+                }
+                for name, provider in central.providers.items()
+            ],
+            "favorites": [redact(name, hidden) for name in central.favorites],
+            "modes": mode_options(config),
+            "error": error,
+        }
+
+    @app.put("/api/ai")
+    def put_ai(body: dict[str, Any]) -> dict[str, Any]:
+        if service.state.resolve().is_relative_to(service.root.resolve()):
+            raise HTTPException(
+                status_code=400, detail="state directory must be outside the project"
+            )
+        try:
+            if body == {"use_default": True}:
+                (service.state / "ai.json").unlink(missing_ok=True)
+            else:
+                choice = ProjectAI.model_validate(body)
+                save_project_ai(service.state, choice, load_config(service.config_dir))
+            return get_ai()
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="invalid model reference or mode") from exc
+
     @app.post("/api/diagnose")
     def start_diagnosis(body: dict[str, Any] | None = None) -> JSONResponse:
         try:
@@ -202,7 +266,7 @@ def install_diagnosis_api(app: FastAPI, service: DiagnosisService) -> None:
 
     @app.get("/api/diagnoses/modes")
     def diagnosis_modes() -> dict[str, Any]:
-        config = load_config(service.config_dir)
+        config, _ = resolve_project_ai(load_config(service.config_dir), service.state)
         options = mode_options(config)
         try:
             default = select_mode(config)

@@ -15,6 +15,10 @@ LOCAL_PORTS = (11434, 1234, 8080, 8000)
 
 def models(provider: Provider, timeout: float = 1.5) -> list[str]:
     """List model IDs at a configured endpoint without redirects or environment proxies."""
+    if provider.kind == "cli":
+        from encomm_synapse.llm.cli import models as cli_models
+
+        return cli_models(provider.cli or "codex")
     url = provider.base_url + ("/models" if provider.kind == "openai" else "/v1/models")
     headers = dict(provider.headers)
     if provider.key():

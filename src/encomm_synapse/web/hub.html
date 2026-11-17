@@ -82,6 +82,7 @@
       <div class="dialog-foot">
         <span class="status" id="dialog-status">Browse or paste a path</span>
         <div class="row">
+          <button type="button" class="btn danger" id="add-anyway" hidden>Add anyway</button>
           <button type="button" class="btn" id="browser-up">Up</button>
           <button type="button" class="btn primary" id="select-folder">
             Select this folder
@@ -94,16 +95,23 @@
       <div class="dialog-head"><span>MODELS</span><button id="llm-close" type="button" aria-label="Close Models">×</button></div>
       <div class="dialog-body">
         <p id="llm-status" aria-live="polite"></p>
-        <h3>Saved models</h3><div id="llm-providers"></div>
+        <h3>Saved models</h3><input id="llm-search" type="search" placeholder="Search models" aria-label="Search saved models" /><div id="llm-providers"></div>
         <h3>Add a model</h3><div id="llm-cards" class="model-cards"></div>
         <div id="llm-editor" class="llm-fields" hidden>
           <h4 id="llm-provider-title"></h4>
+          <div id="llm-account" hidden>
+            <p>Uses your subscription's usage limits, shared with your own use of this tool.</p>
+            <button class="btn" id="llm-connect" type="button">Connect account</button>
+            <span id="llm-account-status" aria-live="polite"></span>
+            <a id="llm-account-open" target="_blank" rel="noopener noreferrer" hidden>Open</a>
+            <button class="btn" id="llm-account-copy" type="button" hidden>Copy</button>
+          </div>
           <label id="llm-key-label">API key <input id="llm-key" type="password" autocomplete="off" /></label>
           <button class="btn" id="llm-models-load" type="button">List models</button>
           <label>Model <select id="llm-model-select"></select></label>
-          <label>Or enter a model name <input id="llm-model" /></label>
+          <label>Add custom model… <input id="llm-model" /></label>
           <details><summary>Advanced</summary>
-            <label>Kind <select id="llm-kind"><option value="openai">OpenAI compatible</option><option value="anthropic">Anthropic</option></select></label>
+            <label>Kind <select id="llm-kind"><option value="openai">OpenAI compatible</option><option value="anthropic">Anthropic</option><option value="cli">Subscription CLI</option></select></label>
             <label>Base URL <input id="llm-url" /></label>
             <label>Key environment variable <input id="llm-key-env" /></label>
             <label>Extra headers (JSON object) <textarea id="llm-headers">{}</textarea></label>

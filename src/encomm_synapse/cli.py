@@ -70,6 +70,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     add_parser = commands.add_parser("add", help="register a project without serving")
     add_parser.add_argument("path", help="repository root to register")
+    add_parser.add_argument("--add-anyway", action="store_true", help="confirm a folder warning")
 
     index_parser = commands.add_parser("index", help="index a repository into its state dir")
     index_parser.add_argument("path", help="repository root to observe")
@@ -155,6 +156,14 @@ def _build_parser() -> argparse.ArgumentParser:
     diagnose_parser.add_argument("--json", action="store_true", dest="as_json")
     diagnose_parser.add_argument("--keep-work", action="store_true")
     diagnose_parser.add_argument("--mode", choices=("single", "pair", "pair_arbiter", "panel"))
+    diagnose_parser.add_argument("--model-a", help="centrally configured model for role A")
+    diagnose_parser.add_argument("--model-b", help="centrally configured model for role B")
+    diagnose_parser.add_argument(
+        "--model-arbiter",
+        "--model-referee",
+        dest="model_arbiter",
+        help="centrally configured model for the referee or third role",
+    )
 
     llm_parser = commands.add_parser("llm", help="inspect or test configured model providers")
     llm_commands = llm_parser.add_subparsers(dest="llm_command", required=True)
@@ -255,11 +264,18 @@ def _hub(port: int, open_browser: bool) -> int:
     return 0
 
 
-def _add(path: Path) -> int:
+def _add(path: Path, *, confirmed: bool = False) -> int:
+    from encomm_synapse.project_safety import inspect_folder
+
     registry = ProjectRegistry(paths.default_config_dir())
     try:
-        project = registry.add(path)
-    except ValueError as exc:
+        resolved = path.expanduser().resolve()
+        warning = inspect_folder(resolved, registry.config_dir)
+        if warning is not None and (not warning.confirmable or not confirmed):
+            print("error: " + warning.message, file=sys.stderr)
+            return 2
+        project = registry.add(resolved)
+    except (OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     print(project.model_dump_json())
@@ -297,7 +313,7 @@ def main(argv: list[str] | None = None) -> int:
         return _hub(args.port, not args.no_browser)
 
     if args.command == "add":
-        return _add(Path(args.path))
+        return _add(Path(args.path), confirmed=args.add_anyway)
 
     if args.command == "index":
         root = _require_directory(args.path)
@@ -458,7 +474,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "diagnose":
         from encomm_synapse.analysis import current_test_state
         from encomm_synapse.diagnosis.consensus import diagnose
-        from encomm_synapse.llm.config import load_config, redact, secrets
+        from encomm_synapse.llm.config import LlmConfig, load_config, redact, secrets, select_mode
+        from encomm_synapse.llm.project_ai import resolve_project_ai
         from encomm_synapse.runner.run import TestRunner
 
         root = _require_directory(args.path)
@@ -473,7 +490,20 @@ def main(argv: list[str] | None = None) -> int:
             print("error: LLM configuration directory must be outside the target", file=sys.stderr)
             return 1
         try:
-            config = load_config()
+            config, _ = resolve_project_ai(load_config(), state)
+            if any((args.model_a, args.model_b, args.model_arbiter)):
+                values = config.model_dump()
+                roles = dict(values["roles"])
+                for role, name in (
+                    ("a", args.model_a),
+                    ("b", args.model_b),
+                    ("arbiter", args.model_arbiter),
+                ):
+                    if name is not None:
+                        roles[role] = name
+                values["roles"] = roles
+                config = LlmConfig.model_validate(values)
+            select_mode(config, args.mode)
         except (OSError, ValueError):
             print("error: invalid LLM configuration", file=sys.stderr)
             return 1

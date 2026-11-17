@@ -6,6 +6,7 @@ import json
 import urllib.error
 import urllib.request
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 from encomm_synapse.llm.config import Provider, redact
@@ -38,12 +39,23 @@ def complete(
     timeout: float,
     *,
     history: Sequence[tuple[str, str]] = (),
+    state: Path | None = None,
 ) -> str:
     """Send one request; redirects are refused to keep credentials at the configured endpoint."""
-    key = provider.key()
-    headers = {"content-type": "application/json", **provider.headers}
     if any(role not in {"user", "assistant"} for role, _ in history):
         raise ValueError("invalid conversation role")
+    if provider.kind == "cli":
+        from encomm_synapse.llm.cli import CliError
+        from encomm_synapse.llm.cli import complete as cli_complete
+        from encomm_synapse.paths import default_config_dir
+
+        prompt = "\n\n".join([system, *(f"{role}: {text}" for role, text in history), user])
+        try:
+            return cli_complete(provider, prompt, state or default_config_dir(), timeout)
+        except CliError as exc:
+            raise LlmError(str(exc)) from None
+    key = provider.key()
+    headers = {"content-type": "application/json", **provider.headers}
     messages = [{"role": role, "content": content} for role, content in history]
     messages.append({"role": "user", "content": user})
     if provider.kind == "openai":

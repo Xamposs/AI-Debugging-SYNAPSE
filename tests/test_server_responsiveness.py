@@ -105,7 +105,7 @@ def test_hub_stream_keeps_loop_responsive_during_db_wait(
 
 
 def _alive(pid: int) -> bool:
-    if os.name == "nt":
+    if sys.platform == "win32":
         import ctypes
         from ctypes import wintypes
 

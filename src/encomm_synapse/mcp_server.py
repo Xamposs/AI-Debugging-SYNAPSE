@@ -345,9 +345,10 @@ def create_mcp_server(root: Path, state_dir: Path, *, enable_gate: bool = False)
         """Run diagnosis and return its result and winning patch, if any."""
         from encomm_synapse.diagnosis.consensus import diagnose
         from encomm_synapse.llm.config import load_config, redact, secrets
+        from encomm_synapse.llm.project_ai import resolve_project_ai
 
         try:
-            config = load_config()
+            config, _ = resolve_project_ai(load_config(), state_dir)
         except (OSError, ValueError):
             return {"error": "invalid LLM configuration"}
         try:
@@ -370,9 +371,10 @@ def create_mcp_server(root: Path, state_dir: Path, *, enable_gate: bool = False)
 
     # Preserve the original read-only tool inventory when no model is configured.
     from encomm_synapse.llm.config import load_config
+    from encomm_synapse.llm.project_ai import resolve_project_ai
 
     try:
-        configured = load_config().roles.a is not None
+        configured = resolve_project_ai(load_config(), state_dir)[0].roles.a is not None
     except (OSError, ValueError):
         configured = False
     if configured:

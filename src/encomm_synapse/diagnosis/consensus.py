@@ -104,6 +104,8 @@ def _ask(
     valid_nodes: set[str] | None = None,
     user_rules: str = "",
     source_for_node: Callable[[str], str | None] | None = None,
+    *,
+    state: Path | None = None,
 ) -> dict[str, Any]:
     started = time.monotonic()
     model_calls = 0
@@ -149,6 +151,7 @@ def _ask(
                 system,
                 prompt,
                 min(timeout, remaining),
+                state=state,
             )
             for key, count in getattr(text, "usage", {}).items():
                 usage[key] = usage.get(key, 0) + count
@@ -176,6 +179,7 @@ def _ask(
                     followup,
                     min(timeout, remaining),
                     history=[("user", prompt), ("assistant", text)],
+                    state=state,
                 )
                 for key, count in getattr(revised, "usage", {}).items():
                     usage[key] = usage.get(key, 0) + count
@@ -389,6 +393,7 @@ def diagnose(
                     valid_nodes,
                     config.rules,
                     requested_source,
+                    **({"state": directory} if config.providers[roles[role]].kind == "cli" else {}),
                 )
                 for role in role_names
             }

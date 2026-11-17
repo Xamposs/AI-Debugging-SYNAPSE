@@ -124,6 +124,7 @@ window.onDiagnosisEvent = (event) => {
 
 document.getElementById("diagnose-open").addEventListener("click", async () => {
   diagnosisDialog.showModal();
+  if (window.refreshProjectAi) window.refreshProjectAi().catch(() => {});
   fetch("api/diagnoses/modes").then((response) => response.json()).then((data) => {
     const select = document.getElementById("diagnosis-mode");
     select.replaceChildren();
@@ -143,6 +144,10 @@ document.getElementById("diagnose-open").addEventListener("click", async () => {
     const list = await response.json();
     if (list.length) showDiagnosis(list[0]);
   }
+});
+document.getElementById("diagnosis-change").addEventListener("click", () => {
+  diagnosisDialog.close();
+  window.openProjectAi(true);
 });
 document.getElementById("diagnosis-close").addEventListener("click", () => diagnosisDialog.close());
 document.getElementById("diagnosis-start").addEventListener("click", async () => {
