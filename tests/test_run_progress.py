@@ -96,3 +96,34 @@ def test_streaming_progress_and_cancel_keep_completed_results(tmp_path: Path, mi
         assert any(event.type == "test.progress" for event in store.events_since(0))
     assert not (root / ".pytest_cache").exists()
     assert any(path.is_dir() for path in state.glob("t-*"))
+
+
+def test_list_tests_filters_status_and_search(tmp_path: Path) -> None:
+    root, state = _project(tmp_path)
+    with Store(db_path(state)) as store:
+        store.set_test_statuses(
+            [
+                ("tests/test_app.py::test_fast", "passed", "abc123", "today", None),
+                ("tests/test_app.py::test_slow", "error", "abc123", "today", None),
+            ]
+        )
+    with TestClient(create_app(root, state)) as client:
+        assert len(client.get("/api/tests/list").json()) == 2
+        failed = client.get("/api/tests/list", params={"status": "failed", "q": "SLOW"}).json()
+        assert len(failed) == 1
+        assert failed[0]["status"] == "error"
+        assert failed[0]["duration_s"] is None
+        assert client.get("/api/tests/list", params={"status": "other"}).status_code == 400
+
+
+def test_ingested_test_duration_is_available_without_junit_file(tmp_path: Path) -> None:
+    from encomm_synapse.runner.junit import CaseResult
+    from encomm_synapse.runner.run import _ingest
+
+    root, state = _project(tmp_path)
+    case = CaseResult("tests.test_app", "test_fast", "passed", None, "", 1.25)
+    _ingest(root, state, state / "missing-trace", [case], "abc123", {})
+    with TestClient(create_app(root, state)) as client:
+        result = client.get("/api/tests/list").json()
+    assert len(result) == 1
+    assert result[0]["duration_s"] == 1.25

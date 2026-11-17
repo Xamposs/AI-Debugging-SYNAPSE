@@ -1473,3 +1473,19 @@ dialog#add-dialog::backdrop {
   border: 1px solid var(--line);
   border-radius: 6px;
 }
+
+.run-summary { padding: 10px 16px; border-left: 3px solid #94a3b8; }
+.run-summary.passed { border-color: #22c55e; }
+.run-summary.failed { border-color: #ef4444; }
+.run-summary.error { border-color: #f59e0b; }
+.test-menu button:disabled { color: #94a3b8; cursor: default; }
+
+#tests-log { max-height: 240px; overflow: auto; white-space: pre-wrap; }
+
+.test-status-passed { color: #22c55e; }
+.test-status-failed, .test-status-error { color: #ef4444; }
+.test-status-skipped { color: #94a3b8; }
+
+.explorer-item { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.explorer-kind { flex: none; font-size: 0.75em; opacity: 0.7; }
+.explorer-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

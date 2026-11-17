@@ -24,7 +24,12 @@ function makeExplorerItem(label, path, node) {
   const button = document.createElement("button"); button.type = "button"; button.className = "explorer-item";
   button.dataset.explorerId = node?.id || path;
   if (button.dataset.explorerId === explorerSelection) button.classList.add("selected");
-  button.append(document.createTextNode(label));
+  button.title = label;
+  if (node) {
+    const kind = document.createElement("span"); kind.className = "explorer-kind"; kind.textContent = node.kind;
+    const name = document.createElement("span"); name.className = "explorer-name"; name.textContent = node.qualname;
+    button.append(kind, name);
+  } else button.append(document.createTextNode(label));
   const badges = fileBadges(path);
   if (badges.length) { const badge = document.createElement("span"); badge.className = "explorer-badge"; badge.textContent = ` · ${badges.join(" · ")}`; button.append(badge); }
   button.addEventListener("click", () => openExplorerNode(path, node));

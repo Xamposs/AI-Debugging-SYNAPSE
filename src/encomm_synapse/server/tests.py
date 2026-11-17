@@ -7,6 +7,7 @@ import json
 import threading
 import time
 import uuid
+import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -26,7 +27,14 @@ from encomm_synapse.runner.adapters import (
     load_config,
     save_config,
 )
-from encomm_synapse.runner.run import RUN_BUSY, RunBusyError, TestRunner, run_lock_held
+from encomm_synapse.runner.junit import parse_junit
+from encomm_synapse.runner.run import (
+    RUN_BUSY,
+    RunBusyError,
+    TestRunner,
+    resolve_test_id,
+    run_lock_held,
+)
 from encomm_synapse.store import Store
 
 AUTO_RUN_DELAY_S = 2.0
@@ -141,6 +149,8 @@ class TestService:
             "failing": sum(1 for item in triaged if item["triage"] != "flaky"),
             "known_tests": tests_now.known_tests,
             "recent_changes": changed,
+            "affected_available": bool(self.selected("affected")),
+            "failed_available": bool(self.selected("failed")),
             "last_run": self.last_run(),
             "last_full_run": self.last_full_run(),
             "progress": progress,
@@ -208,6 +218,57 @@ class TestService:
             event.payload
             for event in events
             if event.type == "test.result" and event.payload.get("run_id") == run_id
+        ]
+
+    def list_tests(self, status: str = "", query: str = "") -> list[dict[str, Any]]:
+        """Return last known statuses and available durations for each test."""
+        with Store(db_path(self.state_dir)) as store:
+            rows = list(
+                store._db().execute(
+                    "SELECT test_id, status, run_id, finished_at, detail "
+                    "FROM test_status ORDER BY test_id"
+                )
+            )
+            nodes = store.nodes()
+        files = {node.path for node in nodes if node.kind == "file"}
+        ids = {node.id for node in nodes}
+        durations: dict[tuple[str, str], float] = {}
+        for run_id in {str(row["run_id"]) for row in rows}:
+            if not all(c in "0123456789abcdef" for c in run_id):
+                continue
+            try:
+                cases = parse_junit(self.state_dir / f"junit-{run_id}.xml")
+            except (OSError, ValueError, ET.ParseError):
+                continue
+            for case in cases:
+                test_id, _ = resolve_test_id(case.classname, case.name, files, ids)
+                durations[(run_id, test_id)] = case.time_s
+
+        def duration(row: Any) -> float | None:
+            if row["detail"]:
+                try:
+                    value = json.loads(row["detail"]).get("duration_s")
+                    if isinstance(value, (int, float)):
+                        return float(value)
+                except (ValueError, AttributeError):
+                    pass
+            return durations.get((row["run_id"], row["test_id"]))
+
+        return [
+            {
+                "test_id": row["test_id"],
+                "status": row["status"],
+                "finished_at": row["finished_at"],
+                "duration_s": duration(row),
+            }
+            for row in rows
+            if (
+                not status
+                or row["status"] == status
+                or status == "failed"
+                and row["status"] == "error"
+            )
+            and query.casefold() in row["test_id"].casefold()
         ]
 
     # -- runs ------------------------------------------------------------
@@ -406,6 +467,30 @@ def install_test_api(app: FastAPI, service: TestService) -> None:
     @app.get("/api/tests/results")
     def tests_results(run_id: str | None = None) -> list[dict[str, Any]]:
         return service.results(run_id)
+
+    @app.get("/api/tests/list")
+    def tests_list(status: str = "", q: str = "") -> list[dict[str, Any]]:
+        if status not in {"", "failed", "passed", "skipped"}:
+            raise HTTPException(status_code=400, detail="unknown test status")
+        return service.list_tests(status, q)
+
+    @app.get("/api/tests/log")
+    def tests_log() -> dict[str, str]:
+        last = service.last_run()
+        run_id = last.get("run_id") if last else None
+        if (
+            not isinstance(run_id, str)
+            or not run_id
+            or any(c not in "0123456789abcdef" for c in run_id)
+        ):
+            return {"text": ""}
+        try:
+            with (service.state_dir / f"test-{run_id}.log").open("rb") as stream:
+                stream.seek(0, 2)
+                stream.seek(max(0, stream.tell() - 65536))
+                return {"text": stream.read().decode("utf-8", "replace")}
+        except OSError:
+            return {"text": ""}
 
     @app.get("/api/tests/failures")
     def tests_failures() -> list[dict[str, Any]]:

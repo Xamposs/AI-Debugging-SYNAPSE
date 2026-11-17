@@ -10,6 +10,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from encomm_synapse import proc
 from encomm_synapse.llm import accounts, cli
 from encomm_synapse.llm.config import LlmConfig, Provider, Roles, load_config, save_config
 from encomm_synapse.server import hub
@@ -23,6 +24,7 @@ def test_connected_account_fills_roles_and_projects_keep_existing_role(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(cli, "status", lambda _preset: {"installed": True, "connected": True})
+    monkeypatch.setattr(cli, "models", lambda preset: list(cli.MODELS[preset]))
     assert accounts.sync_account("codex", tmp_path)
     config = load_config(tmp_path)
     default_name = accounts.provider_name("codex", cli.MODELS["codex"][0])
@@ -59,9 +61,11 @@ def test_connected_status_populates_central_picker_and_cli_model_list(
     with TestClient(create_hub_app(tmp_path / "config", watch=False), base_url=BASE) as client:
         assert client.get("/api/llm/cli/gemini").json()["connected"] is True
         config = client.get("/api/llm").json()
-        model_name = accounts.provider_name("gemini", cli.MODELS["gemini"][0])
+        model_name = accounts.provider_name("gemini", "gemini-3.5-flash")
         assert config["roles"]["a"] == model_name
         assert model_name in config["providers"]
+        assert accounts.provider_name("gemini", "custom") in config["providers"]
+        assert accounts.provider_name("gemini", "gemini-2.5-pro") not in config["providers"]
         assert client.get("/api/llm/cli/gemini/models").json() == {
             "models": ["gemini-3.5-flash", "custom"]
         }
@@ -115,7 +119,7 @@ def test_project_ai_picker_labels_subscription_models(tmp_path: Path) -> None:
 def test_gemini_model_list_uses_cli_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(cli, "executable", lambda _preset: ["gemini"])
     monkeypatch.setattr(
-        cli.proc,
+        proc,
         "run",
         lambda args, **_kwargs: subprocess.CompletedProcess(
             args,

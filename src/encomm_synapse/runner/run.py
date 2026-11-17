@@ -461,7 +461,9 @@ def _ingest(
                     case.status,
                     run_id,
                     finished_at,
-                    details.get(test_id),
+                    json.dumps(
+                        {**json.loads(details.get(test_id, "{}")), "duration_s": case.time_s}
+                    ),
                 )
         if statuses:
             store.set_test_statuses(statuses.values())

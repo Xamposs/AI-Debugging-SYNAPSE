@@ -1,60 +1,56 @@
 # P9D report
 
-Status: **partial; stopped before the tool-call cap as requested. §1 startup synchronization is implemented and tested. The preceding P9D part-1 commit contains the account/picker work and Gemini/Qwen CLI path, status, login, and answer-adapter work. §3 and §4 remain unimplemented; §5 full gates and §6 manual checks remain incomplete.** No commit, push, or history rewrite was performed.
+Status: **PARTIAL. P9D is not complete.** The requested typing fixes and CLI model synchronization are implemented. Parts of §3 and §4 are implemented, but the static-check baseline, its upgrade/reset path, short package labels, visual verification, and several required tests and manual checks remain open. No commit or push was made.
 
-## §0 Preflight — PASS
+## §0 Preflight
 
-- Last commit at session start: `P9D part 1: accounts, CLI paths, Gemini/Qwen adapters`.
-- The working tree was clean at session start.
-- Repository root verified as `C:/Users/xampos/Desktop/AI Debugging tool/Encomm-Synapse`.
-- LeanCTX resolved via the configured resolver; `lean-ctx 3.10.1`.
-- At handoff, the only modified paths are `src/encomm_synapse/server/hub.py` and `tests/test_llm_accounts.py`; the report is also rewritten in this handoff.
+- Starting commit: `P9D part 2: startup account sync` (`2ff7173`); working tree clean.
+- The original P9D preflight was performed in earlier work; this continuation did not run a full preflight suite before changes.
 
-## §1 Subscriptions give you models immediately — IMPLEMENTED; startup addition verified
+## §1 Models
 
-The committed part-1 work registers connected account models with stable account labels, preserves existing roles, groups models in the central and project pickers, and syncs on a connected CLI status response. This continuation adds background `sync_all(config_dir)` on hub startup when the hub is using SYNAPSE's default user configuration directory; temporary/custom config directories used by tests do not trigger host-account checks. Per-account status polling still syncs connected accounts for those directories.
+- Fixed the three typing errors in the account and subscription CLI tests by patching `sys` and `encomm_synapse.proc` directly.
+- `sync_account` now uses `cli.models(preset)` and preserves existing role selections. The focused account test checks a discovered model outside the curated list.
+- Local Codex status is connected and `cli.models("codex")` returned its bundled catalog. The project picker was not manually verified.
 
-Verification: `tests/test_llm_accounts.py` → **5 passed in 0.62s**; targeted Ruff check passed; targeted format check reported **2 files already formatted**. The startup test confirms the default-config startup sync is dispatched in a background thread.
+## §2 CLI installation and adapters
 
-## §2 CLI installs and adapters — PART 1 COMMITTED; sign-in/manual real-answer checks OPEN
+- The previously implemented adapters were not redone. The installed CLI status check showed Codex, Claude and Gemini connected; Qwen installed but not connected at the last check. Claude and Gemini sign-ins were started during this continuation and subsequently reported connected. Qwen sign-in was started and was still disconnected at the last status check.
+- Gemini uses `-p "" --approval-mode plan -o json -m <model>`; Qwen uses `-p "" --approval-mode plan --safe-mode --max-tool-calls 0 -o json -m <model>`. These are prior implementations. A real Gemini prompt using `gemini-2.5-pro` failed with CLI exit code 55; no answer was returned. CLI stderr was suppressed by the existing credential-protection behavior. Qwen was not verified with a real answer.
 
-The prior commit includes the Windows `package.json` bin-entry resolution correction, curated account models and Gemini catalog handling, credential-file-existence checks for Gemini/Qwen, explicit visible-terminal routing for their interactive login, and stdin/empty-working-directory answer adapters with read-only/plan/safe-mode flags. Its focused fake-CLI tests and JavaScript syntax checks passed in the preceding run. The earlier report's installed CLI versions remain: Gemini 0.68.0, Qwen 0.28.0, Claude Code 2.1.326; Codex was locally connected. Gemini, Qwen, and Claude were not signed in in the last verified account-state check. This continuation did not start a sign-in or contact a model.
+## §3 Test runs — PARTIAL
 
-## §3 Test runs you can see — NOT IMPLEMENTED
+- Added disabled menu options, non-streaming progress copy, a dismissible result banner, a Tests tab with status/search filters and log tail, and a test-list API. Per-test durations are saved in state during result ingestion; older data may have no duration.
+- Added status-ring drawing with failed/error taking precedence over passed and skipped for members of the current map view. Banner, ring aggregation, visual layout and click-to-source behavior have not received the requested comprehensive tests or browser verification. The §3 acceptance criteria are therefore not verified.
+- Focused tests passed: account/CLI/test-run/shortcut set `25 passed in 6.61s`; subsequent ingestion, triage and multirunner set `42 passed in 23.78s`; viewer/responsiveness/test-run set `13 passed in 8.20s`; duration-specific test set `5 passed in 4.45s`. JavaScript syntax checks passed.
 
-No §3 source changes were made. Schema version/duration persistence, menu disabled reasons, non-streaming progress copy, result banner/dismissal, Tests tab and APIs, run-log tail API, and status rings remain open. A proposed multi-file patch did not apply; the patch tool reported validation failure and made no file changes. No §3 behavior is claimed.
+## §4 Baselines and labels — PARTIAL
 
-## §4 Static-check baseline and map/explorer labels — NOT IMPLEMENTED
+- Added portable fallbacks for Windows subprocess flags and a test simulating missing constants. Moved unresolved-reference count and explanation into the Map key. Added collision avoidance for map labels and a one-line Explorer kind/name treatment; these visual changes are not manually verified.
+- **Not implemented:** first-run static baselines, reset, upgrade/migration and associated tests; shortened package labels. No conclusion is claimed about Encomm-Kalhas static problems.
 
-No §4 source changes were made. Baseline/reset events and UI, Linux `CREATE_NO_WINDOW` portability, collision-free labels, explorer kind/name layout, shortened package labels, and the unresolved-reference Map key explanation remain open.
+## §5 Gates
 
-## §5 Gates — INCOMPLETE
+- `uv run pytest` — `418 passed in 376.30s (0:06:16)`
+- `uv run ruff check .` — `All checks passed!`
+- `uv run ruff format --check .` — `142 files already formatted`
+- `uv run mypy src tests` — `Success: no issues found in 138 source files`
+- `uv run mypy --platform linux src tests` — `Success: no issues found in 138 source files`
 
-The required full gates were **not run** after the part-1 commit and startup-sync addition:
+## §6 Manual checks — PARTIAL
 
-- `uv run pytest` — not run as a full suite in this continuation.
-- `uv run ruff check .` — not run repository-wide; targeted check on `hub.py` and `test_llm_accounts.py` passed.
-- `uv run ruff format --check .` — not run repository-wide; targeted check on those two files passed.
-- `uv run mypy src tests` — not run.
-- `uv run mypy --platform linux src tests` — not run.
+- FlowForge full Maven suite ran twice in SYNAPSE state/shadow: 38 passed, 0 failed; latest 3.748 s. The Tests list returned 38 passed with 38 durations after the ingestion fix. Its `git status --short` was empty before and after.
+- Encomm-Kalhas had existing modified and untracked files before and after the read-only checks; its status was identical. Its static baseline was not checked because it is not implemented.
+- A temporary failing FlowForge copy, failed-run/diagnosis checks, and the eight requested screenshots were not produced. The project's AI panel was not manually checked.
+- Claude and Gemini sign-in completed. Qwen sign-in was started in its interactive terminal and was still disconnected at the last status check. A real Gemini adapter prompt failed with exit code 55; no successful adapter answer or diagnosis was obtained.
 
-Environment note: unset `PYTHONPATH` and `PYTHONHOME`, put Git for Windows first on PATH, and use a fresh pytest basetemp under the agent scratch directory.
+## Files changed
 
-## §6 Manual check — NOT DONE
+- `src/encomm_synapse/llm/accounts.py`, `src/encomm_synapse/proc.py`, `src/encomm_synapse/runner/run.py`, `src/encomm_synapse/server/tests.py`.
+- `src/encomm_synapse/web/app.js`, `explorer.js`, `index.html`, `styles.css`.
+- `tests/test_llm_accounts.py`, `test_proc.py`, `test_run_progress.py`, `test_subscription_cli.py`.
+- `handoffs/P9D/P9D_REPORT.md`.
 
-- No Gemini/Qwen/Claude sign-in was started; no browser authorization was performed.
-- No FlowForge full-suite pass/fail runs, temporary failing copy, Diagnose run, or screenshots were produced.
-- No Encomm-Kalhas baseline check was performed.
-- `handoffs/P9D/` has no new manual-check screenshots from this continuation.
+## Limitations
 
-## Files changed in this continuation
-
-- `src/encomm_synapse/server/hub.py` — starts default-config account synchronization in a tracked daemon thread during hub startup.
-- `tests/test_llm_accounts.py` — covers the background startup-sync dispatch.
-- `handoffs/P9D/P9D_REPORT.md` — rewritten with verified progress and remaining work.
-
-## Choices and limitations
-
-- Startup account synchronization is gated to `default_config_dir()` so tests and custom temporary hubs do not unexpectedly inspect host CLI accounts or write account models into test configuration. The normal SYNAPSE hub uses that default directory. Connected-status polling remains an immediate sync path.
-- The full requested P9D package is **not complete**. In particular, the test-results UX, baseline behavior, complete gates, manual owner sign-in/testing, and screenshot set remain outstanding.
-- No Git write was performed.
+The requested work is not ready for acceptance: the baseline feature is absent; package label shortening, manual fail/diagnose checks, screenshots, and comprehensive banner/ring tests remain. No clean audit or complete §3/§4 verdict is claimed.

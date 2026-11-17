@@ -186,7 +186,7 @@ def test_interactive_login_uses_only_explicit_visible_terminal(
             finished.set()
             return 0
 
-    monkeypatch.setattr(cli.sys, "platform", "win32")
+    monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(cli, "executable", lambda _preset: ["official-cli"])
     monkeypatch.setattr(cli, "_environment", lambda: {})
 
@@ -194,7 +194,7 @@ def test_interactive_login_uses_only_explicit_visible_terminal(
         calls.append((command, options))
         return FakeProcess()
 
-    monkeypatch.setattr(cli.proc, "popen", fake_popen)
+    monkeypatch.setattr(proc, "popen", fake_popen)
     jobs.reopen(tmp_path)
     assert cli.login(preset, tmp_path)["started"] is True
     assert finished.wait(timeout=3)

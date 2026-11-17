@@ -474,6 +474,12 @@ function drawPulse(geom, now) {
 function drawNodes(view, geo, now, touched) {
   const focus = focusSet();
   const untestedMembers = new Set(state.untested.map((item) => memberForId(item.id)));
+  const testMembers = new Map();
+  for (const item of state.testRingResults || []) {
+    const member = memberForId(item.test_id);
+    const rank = item.status === "error" || item.status === "failed" ? 3 : item.status === "passed" ? 2 : 1;
+    testMembers.set(member, Math.max(testMembers.get(member) || 0, rank));
+  }
   for (const node of view.nodes) {
     const geom = geo.geoms.get(node.id);
     if (!geom || offscreen(geom, geo)) continue;
@@ -505,6 +511,13 @@ function drawNodes(view, geo, now, touched) {
     ctx.beginPath();
     ctx.arc(geom.x, geom.y, geom.r + 3, 0, Math.PI * 2);
     ctx.stroke();
+    if (testMembers.has(node.id)) {
+      ctx.strokeStyle = ["", "#94a3b8", "#22c55e", "#ef4444"][testMembers.get(node.id)];
+      ctx.lineWidth = 2 / state.zoom;
+      ctx.beginPath();
+      ctx.arc(geom.x, geom.y, geom.r + 20, 0, Math.PI * 2);
+      ctx.stroke();
+    }
     if (untestedMembers.has(node.id)) {
       ctx.strokeStyle = "#9ca3af";
       ctx.lineWidth = 1.8 / state.zoom;
@@ -550,6 +563,7 @@ function drawLabels(view, geo) {
   ctx.textBaseline = "middle";
   const fontSize = 11 / state.zoom;
   ctx.font = `600 ${fontSize}px ui-sans-serif, system-ui, sans-serif`;
+  const occupied = [];
   for (const node of view.nodes) {
     const geom = geo.geoms.get(node.id);
     if (!geom || offscreen(geom, geo)) continue;
@@ -563,8 +577,15 @@ function drawLabels(view, geo) {
     const shortLabel = node.label.length > 34 ? `${node.label.slice(0, 31)}…` : node.label;
     const label = node.kind === "package" ? `${shortLabel} · ${node.files} files` : shortLabel;
     const offset = (geom.r + 8) / state.zoom;
+    const x = geom.x + offset;
+    const width = ctx.measureText(label).width;
+    const height = 14 / state.zoom;
+    const positions = [geom.y + 1 / state.zoom, geom.y - height, geom.y + height];
+    const y = positions.find((candidate) => !occupied.some((box) => x < box.right && x + width > box.left && candidate - height / 2 < box.bottom && candidate + height / 2 > box.top));
+    if (y === undefined) continue;
+    occupied.push({left: x, right: x + width, top: y - height / 2, bottom: y + height / 2});
     ctx.fillStyle = "rgba(230, 233, 239, .92)";
-    ctx.fillText(label, geom.x + offset, geom.y + 1 / state.zoom);
+    ctx.fillText(label, x, y);
   }
 }
 
@@ -1340,16 +1361,28 @@ function renderTests() {
       ? `Last run: cancelled after ${fmt(totals.tests || 0)} tests${age}`
       : `Last run: ${fmt(totals.tests || 0)} tests, ${fmt(failed)} failed${age}`;
   }
+  const summary = document.getElementById("run-summary");
+  if (state.tests.running) summary.hidden = true;
+  else if (last && last.run_id !== window.dismissedRunSummary) {
+    const totals = last.totals || {};
+    const failed = (totals.failed || 0) + (totals.errors || 0);
+    const title = ({manual: "Full suite", full: "Full suite", map: "Test map", failed: "Failed tests", affected: "Affected tests", auto: "Affected tests"})[last.trigger] || "Test run";
+    summary.className = `run-summary ${last.cancelled ? "cancelled" : last.error ? "error" : failed ? "failed" : "passed"}`;
+    setText("run-summary-text", last.cancelled ? `Cancelled after ${fmt(totals.tests || 0)} tests` : last.error ? `Could not run: ${String(last.error).split("\n")[0]}` : failed ? `${title}: ${fmt(failed)} failed of ${fmt(totals.tests || 0)} — see Problems` : `${title} passed — ${fmt(totals.tests || 0)} tests · 0 failed · ${duration(last.duration_ms)}`);
+    summary.hidden = false;
+  }
   const progress = state.tests.progress || {};
   const count = progress.total != null ? `${fmt(progress.done || 0)} / ${fmt(progress.total)}` : `${fmt(progress.done || 0)} tests`;
   const names = {full: "full suite", manual: "full suite", map: "test map", failed: "failed tests", affected: "affected tests", auto: "affected tests"};
-  if (state.tests.running) lastText = `Running ${names[state.tests.trigger] || "tests"} — ${count} · ${duration(progress.elapsed_ms)}`;
+  const waiting = ["maven", "gradle", "dotnet", "ctest", "go"].includes(String(state.tests.adapter || "").toLowerCase()) && !progress.done;
+  const runningText = waiting ? `Running ${names[state.tests.trigger] || "tests"} with ${state.tests.adapter}… ${duration(progress.elapsed_ms)} (results arrive when ${state.tests.adapter} finishes)` : `${count} · ${duration(progress.elapsed_ms)}`;
+  if (state.tests.running) lastText = waiting ? runningText : `Running ${names[state.tests.trigger] || "tests"} — ${runningText}`;
   testPill.textContent = text;
   testPill.className = className;
   setText("test-last", lastText);
   testRun.disabled = state.tests.running;
   document.getElementById("run-progress").hidden = !state.tests.running;
-  setText("run-progress-text", progress.cancelling ? "Cancelling…" : `${count} · ${duration(progress.elapsed_ms)}`);
+  setText("run-progress-text", progress.cancelling ? "Cancelling…" : runningText);
   setText("run-current", progress.current || "");
   const progressBar = document.getElementById("run-progress-bar");
   if (progress.total != null && progress.total > 0) {
@@ -1382,6 +1415,7 @@ async function loadFailuresOnce() {
     const selectedId = state.tests.selected && state.tests.selected.test_id;
     state.tests.selected = state.tests.failures.find((failure) => failure.test_id === selectedId) || state.tests.failures[0] || null;
     await loadProblems();
+    await loadTestRings();
     renderFailures();
     renderTests();
   } catch (error) {
@@ -1504,6 +1538,11 @@ function applyStatus(status) {
   state.tests.lastFull = status.last_full_run || null;
   state.tests.knownTests = Number(status.known_tests) || 0;
   state.tests.recentChanges = Boolean(status.recent_changes);
+  for (const [kind, available, reason, normal] of [["affected", status.affected_available, "Nothing changed since the last run", "Run tests related to recent changes."], ["failed", status.failed_available, "No failing tests", "Run currently failing tests again."]]) {
+    const option = document.querySelector(`[data-run="${kind}"]`);
+    option.disabled = !available;
+    option.querySelector("small").textContent = available ? normal : reason;
+  }
   state.tests.progress = status.progress || null;
   state.tests.trigger = status.trigger || null;
   state.tests.selection = Array.isArray(status.selection) ? status.selection : null;
@@ -2045,3 +2084,50 @@ async function init() {
 }
 
 init();
+
+document.getElementById("run-summary-dismiss").addEventListener("click", () => { window.dismissedRunSummary = state.tests.lastRun?.run_id; document.getElementById("run-summary").hidden = true; });
+
+async function loadTestList() {
+  const params = new URLSearchParams({status: document.getElementById("tests-filter").value, q: document.getElementById("tests-search").value});
+  const response = await fetch(`api/tests/list?${params}`);
+  if (!response.ok) return;
+  const items = await response.json();
+  const list = document.getElementById("tests-list");
+  list.replaceChildren();
+  for (const item of items) {
+    const row = element("button", "failure-row", `${item.status === "passed" ? "●" : item.status === "skipped" ? "○" : "●"} ${item.test_id} · ${item.duration_s == null ? "duration unavailable" : `${item.duration_s.toFixed(2)} s`} · ${item.finished_at}`);
+    row.type = "button";
+    row.classList.add(`test-status-${item.status}`);
+    row.title = item.test_id;
+    row.addEventListener("click", () => {
+      const node = explorerNodes.get(item.test_id);
+      openExplorerNode(String(item.test_id).split("::")[0], node || null);
+    });
+    list.append(row);
+  }
+}
+document.getElementById("tests-filter").addEventListener("change", loadTestList);
+document.getElementById("tests-search").addEventListener("input", loadTestList);
+document.querySelector('[data-panel="tests-panel"]').addEventListener("click", loadTestList);
+
+document.getElementById("tests-show-log").addEventListener("click", async () => {
+  const response = await fetch("api/tests/log");
+  if (!response.ok) return;
+  const log = document.getElementById("tests-log");
+  log.textContent = (await response.json()).text || "No log available.";
+  log.hidden = false;
+});
+
+document.getElementById("summary-show-log").addEventListener("click", () => {
+  document.querySelector('[data-panel="tests-panel"]').click();
+  document.getElementById("tests-show-log").click();
+});
+
+async function loadTestRings() {
+  try {
+    const response = await fetch("api/tests/list");
+    if (!response.ok) return;
+    state.testRingResults = await response.json();
+    state.dirty = true;
+  } catch (error) { console.error("test status request failed", error); }
+}

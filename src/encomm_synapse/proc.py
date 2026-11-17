@@ -28,11 +28,11 @@ def _options(
     flags = int(options.pop("creationflags", 0))
     if sys.platform == "win32":
         if login_terminal:
-            flags |= subprocess.CREATE_NEW_CONSOLE
+            flags |= getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010)
         if not visible:
-            flags |= subprocess.CREATE_NO_WINDOW
+            flags |= getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         if long_job:
-            flags |= subprocess.CREATE_NEW_PROCESS_GROUP
+            flags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
     elif long_job:
         options.setdefault("start_new_session", True)
     if flags:

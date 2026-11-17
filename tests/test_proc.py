@@ -94,3 +94,13 @@ def test_benchmark_applies_patch_without_stdin(tmp_path: Path) -> None:
         root, scratch, patch, "app.py", "app.py::f", b"def f():\n    return 2\n"
     )
     assert not scratch.exists()
+
+
+def test_windows_flags_work_when_constants_are_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("CREATE_NEW_CONSOLE", "CREATE_NO_WINDOW", "CREATE_NEW_PROCESS_GROUP"):
+        monkeypatch.delattr(subprocess, name, raising=False)
+    monkeypatch.setattr(sys, "platform", "win32")
+    options = proc._options({}, long_job=True, visible=False)
+    assert options["creationflags"] == 0x08000200
+    login = proc._options({}, long_job=False, visible=True, login_terminal=True)
+    assert login["creationflags"] == 0x10

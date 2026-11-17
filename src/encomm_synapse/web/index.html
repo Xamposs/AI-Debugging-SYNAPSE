@@ -42,6 +42,8 @@
       </div>
     </header>
 
+    <section id="run-summary" class="run-summary" hidden role="status"><span id="run-summary-text"></span> <button id="summary-show-log" class="btn" type="button">Show log</button> <button id="run-summary-dismiss" class="btn" type="button">Dismiss</button></section>
+
     <section class="run-progress" id="run-progress" hidden aria-live="polite">
       <span id="run-progress-text">Starting tests…</span>
       <progress id="run-progress-bar"></progress>
@@ -68,7 +70,6 @@
       <span><b id="stat-edges">0</b>edges</span>
       <span><b id="stat-changed">0</b>changed · 10 min</span>
       <span><b id="stat-problems">0</b>problems (<b id="stat-failing">0</b> failing tests)</span>
-      <span><b id="stat-unresolved">0</b>unresolved refs</span>
     </div>
 
     <main id="map">
@@ -93,6 +94,7 @@
         />
         <h4>CHANGED BUT UNTESTED</h4>
         <div id="untested-list" aria-live="polite"></div>
+        <p><b id="stat-unresolved">0</b> unresolved refs. Calls to code outside the project or that SYNAPSE could not resolve; not errors.</p>
         <h4>WHAT THE LINES MEAN</h4>
         <div class="legend">
           <i class="swatch solid gold"></i><span>calls</span><em id="legend-calls">0</em>
@@ -162,6 +164,7 @@
       <aside class="viewer-right" aria-label="Project signals">
         <nav class="signal-tabs" aria-label="Project signals">
           <button type="button" class="active" data-panel="failures" aria-pressed="true">Problems</button>
+          <button type="button" data-panel="tests-panel" aria-pressed="false">Tests</button>
           <button type="button" data-panel="suspects" aria-pressed="false">Suspects</button>
           <button type="button" data-panel="checks" aria-pressed="false">Checks</button>
           <button type="button" data-panel="feed" aria-pressed="false">Live feed</button>
@@ -172,6 +175,12 @@
           PROBLEMS <span id="failure-count">0</span>
         </button>
         <div class="failures-body" id="failures-body"></div>
+      </section>
+      <section id="tests-panel" hidden>
+        <label>Filter <select id="tests-filter"><option value="">All</option><option value="failed">Failed</option><option value="passed">Passed</option><option value="skipped">Skipped</option></select></label>
+        <input id="tests-search" type="search" placeholder="Search tests" aria-label="Search tests" />
+        <button id="tests-show-log" class="btn" type="button">Show log</button><pre id="tests-log" hidden></pre>
+        <div id="tests-list"></div>
       </section>
       <section class="suspects" id="suspects" hidden>
         <button type="button" class="feed-head" id="suspects-toggle" aria-expanded="true">

@@ -32,7 +32,7 @@ def provider_name(preset: Preset, model: str) -> str:
 
 
 def sync_account(preset: Preset, config_dir: Path, *, connected: bool | None = None) -> bool:
-    """Register a connected account's curated models without replacing user choices."""
+    """Register a connected account's available models without replacing user choices."""
     if preset not in ACCOUNT_LABELS:
         raise ValueError("unknown subscription account")
     if connected is None:
@@ -41,10 +41,11 @@ def sync_account(preset: Preset, config_dir: Path, *, connected: bool | None = N
     if not connected:
         return False
 
+    models = cli.models(preset)
     with _config_lock:
         config = load_config(config_dir)
         changed = False
-        for model in cli.MODELS[preset]:
+        for model in models:
             name = provider_name(preset, model)
             if name in config.providers:
                 continue
