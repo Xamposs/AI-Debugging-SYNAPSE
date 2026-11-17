@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+import threading
 from pathlib import Path
 
 import pytest
@@ -11,6 +12,7 @@ from fastapi.testclient import TestClient
 
 from encomm_synapse.llm import accounts, cli
 from encomm_synapse.llm.config import LlmConfig, Provider, Roles, load_config, save_config
+from encomm_synapse.server import hub
 from encomm_synapse.server.diagnosis import DiagnosisService, install_diagnosis_api
 from encomm_synapse.server.hub import create_hub_app
 
@@ -63,6 +65,24 @@ def test_connected_status_populates_central_picker_and_cli_model_list(
         assert client.get("/api/llm/cli/gemini/models").json() == {
             "models": ["gemini-3.5-flash", "custom"]
         }
+
+
+def test_default_hub_startup_syncs_connected_accounts_in_background(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    finished = threading.Event()
+    called: list[Path] = []
+
+    def fake_sync(config_dir: Path) -> dict[str, bool]:
+        called.append(config_dir)
+        finished.set()
+        return {}
+
+    monkeypatch.setattr(hub, "default_config_dir", lambda: tmp_path)
+    monkeypatch.setattr(hub, "sync_all", fake_sync)
+    with TestClient(create_hub_app(tmp_path, watch=False), base_url=BASE):
+        assert finished.wait(timeout=3)
+    assert called == [tmp_path]
 
 
 def test_project_ai_picker_labels_subscription_models(tmp_path: Path) -> None:

@@ -27,13 +27,13 @@ from encomm_synapse.checks.service import CheckService
 from encomm_synapse.graph.indexer import Indexer
 from encomm_synapse.live import LiveIndexer
 from encomm_synapse.live.runtime import RuntimeService
-from encomm_synapse.llm.accounts import is_account_preset, sync_account
+from encomm_synapse.llm.accounts import is_account_preset, sync_account, sync_all
 from encomm_synapse.llm.client import LlmError, complete
 from encomm_synapse.llm.config import load_config as load_llm_config
 from encomm_synapse.llm.config import merge_masks, public_config, redact, secrets
 from encomm_synapse.llm.config import save_config as save_llm_config
 from encomm_synapse.llm.discovery import local_models, models
-from encomm_synapse.paths import db_path
+from encomm_synapse.paths import db_path, default_config_dir
 from encomm_synapse.project_safety import inspect_folder, looks_like_project
 from encomm_synapse.projects import Project, ProjectRegistry
 from encomm_synapse.server.app import WEB_DIR, create_app
@@ -227,6 +227,16 @@ def create_hub_app(
         thread.start()
 
     def _startup() -> None:
+        if config_dir.resolve() == default_config_dir().resolve():
+            account_sync = threading.Thread(
+                target=sync_all,
+                args=(config_dir,),
+                name="synapse-account-sync",
+                daemon=True,
+            )
+            with lock:
+                threads.append(account_sync)
+            account_sync.start()
         for project in registry.list():
             runtime = _runtime_for(project)
             runtime.stopped = False

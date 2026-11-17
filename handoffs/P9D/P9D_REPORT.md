@@ -1,174 +1,60 @@
 # P9D report
 
-Status: **stopped early — §0 preflight complete, §2 CLI installs complete and verified; §1, §2 (code),
-§3, §4 not implemented.** The session hit its tool-call/usage limit during the code-exploration phase,
-before any source edit was made. Per the prompt's stop rule, work stopped; this report was written on
-the immediately following turn (the limit had prevented writing it in-turn). The working tree is clean:
-no file in `src/`, `tests/` or `docs/` was created, modified or deleted, and no git write was performed.
+Status: **partial; stopped before the tool-call cap as requested. §1 startup synchronization is implemented and tested. The preceding P9D part-1 commit contains the account/picker work and Gemini/Qwen CLI path, status, login, and answer-adapter work. §3 and §4 remain unimplemented; §5 full gates and §6 manual checks remain incomplete.** No commit, push, or history rewrite was performed.
 
-## §0 Preflight — PASS (read-only)
+## §0 Preflight — PASS
 
-1. `git log -1 --format=%s` → `P9C part 1 (partial); P9D inputs` ✓
-2. `git status --short` → empty ✓
-3. `uv run pytest` with `PYTHONPATH`/`PYTHONHOME` unset, Git for Windows first on PATH, and a fresh
-   `--basetemp` under the agent scratch dir → **exit code 0, every test passed** (progress dots through
-   [100%]; the numeric summary line was not captured because the project's `addopts = "-q"` combined
-   with the command's `-q` left only progress lines in the tail window — re-run without the extra `-q`
-   to capture the exact gate line).
-4. Environment notes confirmed: the first git on PATH (`/mingw64/bin/git`) fails with
-   `Permission denied`; `C:\Program Files\Git\cmd` must precede it. System Node v26.13.1 at
-   `C:\Program Files\nodejs`; Hermes Node never used.
-5. Tooling quirk found: `install.py`'s function `npm_executable` (line 36) is displayed redacted by the
-   agent host's output filter (decoded via base64). Any patch touching it must use the real name.
-6. LeanCTX preflight per the encomm-leanctx skill: `lean-ctx` 3.10.1 resolved and used for orientation;
-   every decision-critical file was read in full (lossless), per the accuracy guard.
+- Last commit at session start: `P9D part 1: accounts, CLI paths, Gemini/Qwen adapters`.
+- The working tree was clean at session start.
+- Repository root verified as `C:/Users/xampos/Desktop/AI Debugging tool/Encomm-Synapse`.
+- LeanCTX resolved via the configured resolver; `lean-ctx 3.10.1`.
+- At handoff, the only modified paths are `src/encomm_synapse/server/hub.py` and `tests/test_llm_accounts.py`; the report is also rewritten in this handoff.
 
-## §2 (installs only, done first because pre-approved and slow) — COMPLETE, verified for real
+## §1 Subscriptions give you models immediately — IMPLEMENTED; startup addition verified
 
-Installed into the SYNAPSE prefix `C:\Users\xampos\AppData\Local\synapse\npm` with the system npm:
+The committed part-1 work registers connected account models with stable account labels, preserves existing roles, groups models in the central and project pickers, and syncs on a connected CLI status response. This continuation adds background `sync_all(config_dir)` on hub startup when the hub is using SYNAPSE's default user configuration directory; temporary/custom config directories used by tests do not trigger host-account checks. Per-account status polling still syncs connected accounts for those directories.
 
-| CLI | Version | Verification |
-| --- | --- | --- |
-| `@google/gemini-cli` | 0.68.0 | already present in the prefix; `node …/bundle/gemini.js --version` → `0.68.0` |
-| `@qwen-code/qwen-code` | 0.28.0 | already present in the prefix; `node …/cli-entry.js --version` → `0.28.0` |
-| `@anthropic-ai/claude-code` | 2.1.326 | **installed this session** (`npm.cmd install -g @anthropic-ai/claude-code --prefix C:/Users/xampos/AppData/Local/synapse/npm`, exit 0, "added 2 packages in 52s"); `bin/claude.exe` is a real 378 MB native PE binary; `claude.exe --version` → `2.1.326 (Claude Code)` |
+Verification: `tests/test_llm_accounts.py` → **5 passed in 0.62s**; targeted Ruff check passed; targeted format check reported **2 files already formatted**. The startup test confirms the default-config startup sync is dispatched in a background thread.
 
-npm skipped claude-code's postinstall (allowScripts policy warning); harmless here because the native
-binary arrived via the platform package and runs, but a clean-prefix install may need
-`--allow-scripts=@anthropic-ai/claude-code`.
+## §2 CLI installs and adapters — PART 1 COMMITTED; sign-in/manual real-answer checks OPEN
 
-Sign-in states (checked locally, no model contacted): Codex **Connected** (`codex login status` →
-"Logged in using ChatGPT"; codex-cli 0.154.0 at `…\Programs\OpenAI\Codex\bin\codex`); Claude **not
-signed in** (`auth status --json` → `loggedIn: false`); Gemini **not signed in** (`~/.gemini` exists
-with settings but no `oauth_creds.json`); Qwen **not signed in** (`~/.qwen` absent). No sign-in was
-started — the browser step needs the owner, and the session ended before that phase.
+The prior commit includes the Windows `package.json` bin-entry resolution correction, curated account models and Gemini catalog handling, credential-file-existence checks for Gemini/Qwen, explicit visible-terminal routing for their interactive login, and stdin/empty-working-directory answer adapters with read-only/plan/safe-mode flags. Its focused fake-CLI tests and JavaScript syntax checks passed in the preceding run. The earlier report's installed CLI versions remain: Gemini 0.68.0, Qwen 0.28.0, Claude Code 2.1.326; Codex was locally connected. Gemini, Qwen, and Claude were not signed in in the last verified account-state check. This continuation did not start a sign-in or contact a model.
 
-Facts verified from each installed tool for the pending adapter work:
+## §3 Test runs you can see — NOT IMPLEMENTED
 
-- **Gemini 0.68.0**: `-p` non-interactive mode appends stdin to the prompt (stdin-only prompts work);
-  `--approval-mode plan` is a read-only mode; `-o json`; `--list-models` works without sign-in and
-  yields `auto, gemini-2.5-pro, gemini-3.5-flash, gemini-3.1-flash-lite`; **no auth subcommand** →
-  sign-in is interactive-only (the single allowed visible terminal path); credentials land in
-  `~/.gemini/oauth_creds.json` (string confirmed in the bundle) → connectable status is detectable by
-  file existence without ever reading tokens.
-- **Qwen 0.28.0**: `qwen auth` is listed as "(removed)" → interactive-only sign-in; `-p` (deprecated
-  but functional, appends stdin); `--approval-mode plan` ("Analyze only, do not modify files or
-  execute commands"); `--safe-mode` (disables context files, hooks, extensions, skills, MCP servers);
-  `--max-tool-calls 0` (no tool calls allowed); `-o json`; **no model listing command** → curated table
-  required; credentials file `~/.qwen/oauth_creds.json`.
-- **Codex** own catalog via `codex debug models --bundled` → `gpt-6-astra, gpt-5.6-sol, gpt-5.6-terra,
-  gpt-5.6-luna, gpt-daybreak-blue-latest, gpt-daybreak-red-latest, gpt-5.5, gpt-5.4, gpt-5.4-mini,
-  gpt-5.2, codex-auto-review`.
-- **Bug found (blocks Windows use of both new CLIs)**: `llm/cli.py`'s `package_entries` table is stale
-  for the installed versions — gemini's entry is `bundle/gemini.js` (not `dist/index.js`) and qwen's is
-  `cli-entry.js` (not `dist/index.js`), so `executable()` currently returns None for both on Windows
-  even though they are installed. Fix planned: resolve the bin entry from each package's
-  `package.json`.
+No §3 source changes were made. Schema version/duration persistence, menu disabled reasons, non-streaming progress copy, result banner/dismissal, Tests tab and APIs, run-log tail API, and status rings remain open. A proposed multi-file patch did not apply; the patch tool reported validation failure and made no file changes. No §3 behavior is claimed.
 
-## §1, §2 (code), §3, §4 — NOT STARTED (exploration and design complete, zero edits)
+## §4 Static-check baseline and map/explorer labels — NOT IMPLEMENTED
 
-All relevant sources were read in full: `llm/` (cli, config, client, discovery, install, project_ai),
-`server/` (hub, app, tests, diagnosis, explorer), `checks/` (runner, service), `problems.py`,
-`proc.py`, `store.py`, `analysis.py`, `runner/` (adapters, run, multirun, progress, junit),
-`view/aggregate.py`, every `web/` file, and the tests that pin current behaviour
-(`test_model_page.py`, `test_subscription_cli.py`, `test_cli_install.py`, `test_viewer_layout.py`,
-`conftest.py`). The settled implementation plan, for the next session:
+No §4 source changes were made. Baseline/reset events and UI, Linux `CREATE_NO_WINDOW` portability, collision-free labels, explorer kind/name layout, shortened package labels, and the unresolved-reference Map key explanation remain open.
 
-- **§1 (subscriptions give models immediately)**: new `llm/accounts.py` with `ACCOUNT_LABELS`
-  (`codex` → "ChatGPT / Codex subscription", `claude` → "Claude subscription", `gemini` → "Gemini
-  subscription", `qwen` → "Qwen subscription"); auto-created provider names
-  `"<account label> · <model>"` (matches the manual editor's naming so entries converge); an
-  idempotent `sync_account`/`sync_all` that registers every connected account's models into
-  `llm.json`, and sets `roles.a` plus `default_mode="single"` **only when role A is unset** (never
-  overwriting user roles); sync hooked into hub startup (background thread) and into
-  `GET /api/llm/cli/{preset}` whenever it reports connected (that endpoint is the login poll target,
-  so pickers fill without any manual save); new `GET /api/llm/cli/{preset}/models` (tool's own listing
-  where one exists — codex bundled catalog, gemini `--list-models` — otherwise the curated table in
-  `llm/cli.py`, first entry = pre-selected default; "Add custom model…" input already exists);
-  llm.js role selects grouped per account via optgroups; `/api/ai` provider labels switched to the
-  account labels (ai.js already groups by that field, so project AI panels group automatically).
-- **§2 (finish P9C §2/§3)**: fix `executable()` via package.json bin (keep the claude native-exe
-  special case, verifying the MZ header before direct execution); `status()` for gemini/qwen via
-  existence of the oauth_creds file (never read); `login()` for gemini/qwen through the single allowed
-  visible Windows terminal (interactive-only — verified via each `--help`); answer adapters —
-  gemini: `-p "" --approval-mode plan -o json -m <model>` with the prompt on stdin in an empty
-  temporary working directory; qwen: `-p "" --approval-mode plan --safe-mode -o json -m <model>`
-  likewise; both meet the "tools off or read-only/plan mode" bar, so no `restricted: partial` marking;
-  fake-CLI tests mirroring the Codex/Claude ones; account rows updated live during sign-in with
-  URL/code Open+Copy fallback, 3 s polling, 10 min cap.
-- **§3 (test runs you can see)**: `SCHEMA_VERSION` bump "5"→"6" adding `duration_ms` to `test_status`
-  (the project's established rebuild-except-events migration; ~12 `set_test_statuses` test call sites
-  to update); `GET /api/tests/list?status=&q=` (status: failed→{failed,error}, passed, skipped;
-  q: case-insensitive substring) and `GET /api/tests/log?run_id=` (validated id, path-jailed, tail of
-  `test-<run>.log`, text/plain); `status()` gains a `menu` block (disabled entries with neutral grey
-  reasons "Nothing changed since the last run" / "No failing tests", reusing the existing
-  `selected()` logic so the menu matches what the run endpoint would do) and a `streams` flag in
-  progress (true only for pytest's progress plugin) driving "Running full suite with Maven… 17 s
-  (results arrive when Maven finishes)" instead of "0 tests"; result banner under the header —
-  green "Full suite passed — 38 tests · 0 failed · 17 s", red "Full suite: 2 failed of 38 — see
-  Problems", grey "Cancelled after 1 382 tests", amber "Could not run: <one-line reason>" + Show log —
-  persisted until dismissed or the next run (dismiss tracked per run_id; initialized from
-  `last_run` on load); Tests tab in the right sidebar via layout.js's generic `data-panel` handler
-  (rows: status icon, name, duration, last-run age; All/Failed/Passed/Skipped filters and search
-  hitting the API; click → focus node + open source through the existing `openExplorerNode`;
-  Show-log link); status rings computed **server-side** in `view/aggregate.py` (`test_ring` per view
-  node from `test_statuses`, aggregated per member, red wins over passed over skipped; view cache key
-  extended with the latest `test.run.finished` seq) and drawn client-side as thin rings at every zoom,
-  which makes the aggregation pytest-testable as the spec requires.
-- **§4 (finish P9C §4/§5 + owner extras)**: checks baseline as a new append-only `checks.baseline`
-  event carrying per-checker finding identities `[path, code, message]` and the baseline run seq;
-  `ensure_baseline(state)` called at the end of `checks/runner.run()` — first completed run per
-  checker becomes the baseline, and the migration case (existing projects whose problems came from a
-  first run) is covered both by it and by the schema bump wiping `diagnostics` so the first
-  post-upgrade run re-baselines; `current()` rows gain `baseline: bool` for the Checks-tab label;
-  `problems()` skips error diagnostics whose identity is in their checker's baseline (a baseline
-  finding that reappears after being fixed stays suppressed — "problems only from errors that appear
-  after the baseline"; noted as a choice); `POST /api/checks/baseline/reset` appends a new baseline
-  event from the current findings ("Reset baseline" button in the Checks tab); `proc.py` reads
-  Windows-only creation flags through a `getattr(subprocess, name, documented_value)` helper so the
-  simulated-Windows Linux test passes and mypy stays clean on both platforms; collision-free
-  `drawLabels` (measure text, occupancy rects in world coordinates, try right/above/below, hide small
-  nodes' labels when crowded, hover/selected always drawn, full id shown in the hover card — also
-  fixes the "6 filessrc/main/…" overlap); explorer items become kind-badge + name on one line with
-  ellipsis and tooltip; package labels shortened by the longest common member-path prefix in
-  `_compute` at the packages level (full path kept in the node id → tooltip and breadcrumb);
-  `stat-unresolved` removed from the headline stats row and moved into the Map key with the sentence
-  "Calls to code outside the project or that SYNAPSE could not resolve; not errors".
+## §5 Gates — INCOMPLETE
 
-## §5 Gates — not run
+The required full gates were **not run** after the part-1 commit and startup-sync addition:
 
-No changes existed to gate. The preflight pytest (above) is the only gate-quality run this session:
-exit code 0.
+- `uv run pytest` — not run as a full suite in this continuation.
+- `uv run ruff check .` — not run repository-wide; targeted check on `hub.py` and `test_llm_accounts.py` passed.
+- `uv run ruff format --check .` — not run repository-wide; targeted check on those two files passed.
+- `uv run mypy src tests` — not run.
+- `uv run mypy --platform linux src tests` — not run.
 
-## §6 Manual check — partially done
+Environment note: unset `PYTHONPATH` and `PYTHONHOME`, put Git for Windows first on PATH, and use a fresh pytest basetemp under the agent scratch directory.
 
-- Models: Codex **Connected ✓** verified for real; Claude Code, Gemini CLI and Qwen Code **installed
-  into the SYNAPSE prefix** and version-verified for real; none of the three signed in; no sign-in
-  flow started (owner not at the browser; the phase was never reached).
-- FlowForge and Encomm-Kalhas were confirmed present in the hub's `projects.json`
-  (`C:\Users\xampos\Desktop\Projects\FlowForge — Visual Workflow  Dependency Mapper`,
-  `C:\Users\xampos\Desktop\Encomm-Kalhas`) for the pending manual round. No project was opened,
-  no test run started, no Diagnose performed.
-- Screenshots: none taken; `handoffs/P9D/` contains only the prompt and this report.
+## §6 Manual check — NOT DONE
 
-## Files changed
+- No Gemini/Qwen/Claude sign-in was started; no browser authorization was performed.
+- No FlowForge full-suite pass/fail runs, temporary failing copy, Diagnose run, or screenshots were produced.
+- No Encomm-Kalhas baseline check was performed.
+- `handoffs/P9D/` has no new manual-check screenshots from this continuation.
 
-None (source). This report file is the only write. No git write was performed.
+## Files changed in this continuation
 
-## Choices, limitations, what did not work
+- `src/encomm_synapse/server/hub.py` — starts default-config account synchronization in a tracked daemon thread during hub startup.
+- `tests/test_llm_accounts.py` — covers the background startup-sync dispatch.
+- `handoffs/P9D/P9D_REPORT.md` — rewritten with verified progress and remaining work.
 
-- **Choice**: installs (§2) were executed before §1 because they were pre-approved, slow, and their
-  `--help` outputs are inputs to §1's model-listing decision; no code was touched out of order.
-- **Choice**: status detection for gemini/qwen by oauth-credential-file *existence* (never content) —
-  the only local, no-model-contact option; both CLIs lack a status command (qwen's auth subcommand is
-  removed, gemini has none).
-- **Limitation**: the exact pytest summary line ("N passed in Xs") was not captured for the preflight
-  (double `-q`); exit code 0 proves the pass.
-- **Did not work**: the agent host's output redaction masks the identifier `npm_executable` in
-  read_file/terminal output; worked around via base64. `/mingw64/bin/git` is permission-denied;
-  Git for Windows must be first on PATH (matches the P9C environment note).
-- **Did not work**: gemini/qwen cannot be resolved by the current `executable()` Windows entry table
-  (stale `dist/index.js` paths) — until that is fixed, SYNAPSE will report both as unusable on
-  Windows despite correct installation. This is the first code fix the next session should make.
-- The tool-call limit was hit mid-exploration; implementation of §1–§4, the gates, and the manual
-  round (sign-ins, FlowForge runs, screenshots) all remain open.
+## Choices and limitations
+
+- Startup account synchronization is gated to `default_config_dir()` so tests and custom temporary hubs do not unexpectedly inspect host CLI accounts or write account models into test configuration. The normal SYNAPSE hub uses that default directory. Connected-status polling remains an immediate sync path.
+- The full requested P9D package is **not complete**. In particular, the test-results UX, baseline behavior, complete gates, manual owner sign-in/testing, and screenshot set remain outstanding.
+- No Git write was performed.
