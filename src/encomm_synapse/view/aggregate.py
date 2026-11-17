@@ -41,6 +41,33 @@ def _depth_for(nodes: list[Node], scope: str) -> int:
     return best[1] if best is not None else base + 1
 
 
+def _package_labels(members: dict[str, list[Node]]) -> dict[str, str]:
+    """Shorten each source tree independently while preserving full package IDs."""
+    trees: dict[tuple[str, ...], list[list[str]]] = {}
+    for member in members:
+        if member == ROOT_LABEL:
+            continue
+        parts = member.split("/")
+        source = next((i for i, part in enumerate(parts) if part == "src"), None)
+        end = 0
+        if source is not None:
+            end = source + 1
+            if parts[end : end + 1] in (["main"], ["test"]) and len(parts) > end + 1:
+                end += 2
+        trees.setdefault(tuple(parts[:end]), []).append(parts)
+    labels: dict[str, str] = {ROOT_LABEL: ROOT_LABEL}
+    for root, paths in trees.items():
+        length = len(root)
+        if len(paths) > 1:
+            for components in zip(*(parts[length:] for parts in paths), strict=False):
+                if len(set(components)) != 1:
+                    break
+                length += 1
+        for parts in paths:
+            labels["/".join(parts)] = "/".join(parts[length:]) or parts[-1]
+    return labels
+
+
 def _recent_changes(store: Store) -> dict[str, str]:
     """Return the latest ``node.changed`` time per node id, looking back 2 000 events."""
     start = max(0, store.latest_seq() - EVENT_LOOKBACK)
@@ -165,6 +192,8 @@ def _compute(
 
     layout = layered_layout(members, {pair: values[0] for pair, values in counts.items()})
 
+    package_labels = _package_labels(members) if level == "packages" else {}
+
     out_nodes: list[dict[str, Any]] = []
     for member in sorted(members):
         group = members[member]
@@ -172,7 +201,8 @@ def _compute(
         symbols = sum(1 for node in group if node.kind != "file")
         size = size_of(member, group)
         if level == "packages":
-            label, kind, files = member, "package", len({node.path for node in group})
+            label = package_labels[member]
+            kind, files = "package", len({node.path for node in group})
         elif level == "files":
             label, kind, files = member.rsplit("/", 1)[-1], "file", 1
         else:

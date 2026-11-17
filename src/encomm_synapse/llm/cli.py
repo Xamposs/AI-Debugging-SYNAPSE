@@ -384,11 +384,15 @@ def complete(provider: Provider, prompt: str, state: Path, timeout: float) -> st
             "--no-chrome",
         ]
     elif preset == "gemini":
+        # The working directory is freshly created and empty; Gemini requires an
+        # explicit trust decision before it will run there without a terminal.
+        prompt = "Answer only; do not run tools.\n\n" + prompt
         args = [
             "-p",
             "",
             "--approval-mode",
             "plan",
+            "--skip-trust",
             "-o",
             "json",
             "-m",

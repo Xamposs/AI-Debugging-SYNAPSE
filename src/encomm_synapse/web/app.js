@@ -999,7 +999,7 @@ function updateCard() {
     if (link.source === node.id) outgoing += link.weight;
   }
   card.replaceChildren();
-  card.append(element("b", "", node.label));
+  card.append(element("b", "", node.kind === "package" ? node.id : node.label));
   card.append(element("div", "meta", `${node.kind} · size ${fmt(node.size)}`));
   card.append(element("div", "meta", `${fmt(incoming)} in · ${fmt(outgoing)} out`));
   const hint = node.kind === "package" || node.kind === "file" ? "CLICK TO OPEN" : "CLICK FOR DETAILS";
@@ -1443,6 +1443,13 @@ async function loadDiagnostics() {
     state.diagnostics = await response.json();
     const body = document.getElementById("checks-body");
     body.replaceChildren();
+    const reset = element("button", "", "Reset baseline");
+    reset.type = "button";
+    reset.addEventListener("click", async () => {
+      const response = await fetch("api/checks/reset-baseline", { method: "POST" });
+      if (response.ok) { await loadDiagnostics(); await loadProblems(); }
+    });
+    body.append(reset);
     const groups = new Map();
     for (const item of state.diagnostics) {
       const key = item.node_id || item.path;
@@ -1456,7 +1463,7 @@ async function loadDiagnostics() {
       button.addEventListener("click", () => openSuspect(node));
       group.append(button);
       for (const item of items) {
-        group.append(element("div", "message", `${item.severity} · ${item.checker} · ${item.line}: ${item.message}`));
+        group.append(element("div", "message", `${item.severity} · ${item.checker}${item.baseline ? " · baseline" : ""} · ${item.line}: ${item.message}`));
       }
       body.append(group);
     }

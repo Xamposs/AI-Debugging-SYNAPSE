@@ -275,6 +275,10 @@ for (const name of subscriptionNames) {
   const preset = presets[name][3];
   const row = document.createElement("div"); row.className = "account-row";
   const title = document.createElement("strong"); title.textContent = name;
+  if (preset === "gemini") {
+    title.title = "Restricted: partial. Gemini runs in an empty directory with an answer-only instruction; its headless mode cannot guarantee tools are disabled.";
+    title.textContent += " · restricted: partial";
+  }
   const status = document.createElement("span"); status.className = "account-state"; status.textContent = "Checking…"; status.setAttribute("aria-live", "polite");
   const connect = document.createElement("button"); connect.type = "button"; connect.className = "btn primary"; connect.textContent = "Connect"; connect.disabled = true;
   connect.addEventListener("click", async () => {

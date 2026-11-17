@@ -254,9 +254,9 @@ def test_cli_type_error_and_mcp_diagnostics(
     monkeypatch.setattr(check, "SETTLE_S", 0.01)
     monkeypatch.setattr(check, "POLL_S", 0.01)
     assert (
-        cli.main(["check", str(root), "--state-dir", str(state), "--json", "--timeout", "20"]) == 1
+        cli.main(["check", str(root), "--state-dir", str(state), "--json", "--timeout", "20"]) == 2
     )
-    assert json.loads(capsys.readouterr().out)["problems"][0]["kind"] == "static_error"
+    assert json.loads(capsys.readouterr().out)["problems"] == []
     server: Any = create_mcp_server(root, state, enable_gate=True)
     result = asyncio.run(server.call_tool("synapse_diagnostics", {"path": "src.py"}))
     assert result.structured_content["diagnostics"][0]["checker"] == "mypy"
@@ -506,3 +506,50 @@ def test_mypy_json_parser() -> None:
 )
 def test_informational_messages_are_not_errors(name: str, text: str) -> None:
     assert parse(name, text) == []
+
+
+def test_baseline_upgrade_reset_and_reappearance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from encomm_synapse.paths import db_path
+    from encomm_synapse.store import Store
+
+    root, state = tmp_path / "repo", tmp_path / "state"
+    root.mkdir()
+    (root / "ruff.toml").write_text("", encoding="utf-8")
+    (root / "src.py").write_text("def function():\n    return 1\n", encoding="utf-8")
+    Indexer(root, state).index()
+    monkeypatch.setattr(adapters, "resolve_tool", lambda tool: [sys.executable, str(FAKE), tool])
+    monkeypatch.setenv("P5_TOOL_LOG", str(tmp_path / "log"))
+    monkeypatch.setenv("P5_TOOL_OUTPUT", SAMPLES["ruff"])
+    monkeypatch.setenv("P5_TOOL_EXIT", "1")
+    # Simulate a run saved by an older version before baseline events existed.
+    with monkeypatch.context() as legacy:
+        legacy.setattr(runner, "_baselines", lambda *_args, **_kwargs: {})
+        first = runner.run(root, state)
+    # No baseline event exists yet: this also simulates upgrade of legacy state.
+    with Store(db_path(state)) as store:
+        assert not any(e.type == "checks.baseline" for e in store.events_since(0))
+    assert runner.current(state)[0]["baseline"]
+    assert problems(state, root) == []
+    with Store(db_path(state)) as store:
+        assert any(
+            e.type == "checks.baseline" and e.payload["checkers"]["ruff"] == first["seq"]
+            for e in store.events_since(0)
+        )
+    extra = json.loads(SAMPLES["ruff"])
+    extra.append({**extra[0], "message": "new error"})
+    monkeypatch.setenv("P5_TOOL_OUTPUT", json.dumps(extra))
+    runner.run(root, state)
+    assert len(problems(state, root)) == 1
+    client = TestClient(create_app(root, state))
+    assert client.post("/api/checks/reset-baseline").status_code == 200
+    assert problems(state, root) == []
+    assert all(row["baseline"] for row in runner.current(state))
+    monkeypatch.setenv("P5_TOOL_OUTPUT", "[]")
+    monkeypatch.setenv("P5_TOOL_EXIT", "0")
+    runner.run(root, state)
+    monkeypatch.setenv("P5_TOOL_OUTPUT", SAMPLES["ruff"])
+    monkeypatch.setenv("P5_TOOL_EXIT", "1")
+    runner.run(root, state)
+    assert len(problems(state, root)) == 1

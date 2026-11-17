@@ -234,9 +234,53 @@ def _identity(row: dict[str, Any]) -> tuple[str, str, str, str]:
     return (str(row["checker"]), str(row["path"]), str(row.get("code") or ""), str(row["message"]))
 
 
-def current(state: Path, path: str | None = None) -> list[dict[str, Any]]:
-    """Return current diagnostics with the sequence where each first appeared."""
+def _baselines(store: Store, *, reset: bool = False) -> dict[str, int]:
+    """Append baseline events for old projects, or reset to the latest complete runs."""
+    conn = store._db()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        events = store.events_since(0)
+        baselines: dict[str, int] = {}
+        completed: dict[str, list[int]] = {}
+        for event in events:
+            if event.type == "checks.baseline":
+                baselines.update(event.payload.get("checkers", {}))
+            elif event.type == "checks.finished":
+                for name, info in event.payload.get("checkers", {}).items():
+                    if info.get("complete"):
+                        completed.setdefault(name, []).append(event.seq)
+        updates = {
+            name: (seqs[-1] if reset else seqs[0])
+            for name, seqs in completed.items()
+            if reset or name not in baselines
+        }
+        if updates:
+            conn.execute(
+                "INSERT INTO events (ts, type, payload) VALUES (?, ?, ?)",
+                (
+                    datetime.now(UTC).isoformat(),
+                    "checks.baseline",
+                    json.dumps({"checkers": updates}),
+                ),
+            )
+            baselines.update(updates)
+        conn.commit()
+        return baselines
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def reset_baseline(state: Path) -> dict[str, int]:
+    """Treat each checker's latest completed snapshot as its new baseline."""
     with Store(db_path(state)) as store:
+        return _baselines(store, reset=True)
+
+
+def current(state: Path, path: str | None = None) -> list[dict[str, Any]]:
+    """Return current diagnostics, including their first sequence and baseline status."""
+    with Store(db_path(state)) as store:
+        baselines = _baselines(store)
         events = [event for event in store.events_since(0) if event.type == "checks.finished"]
         rows = [
             dict(row)
@@ -255,11 +299,23 @@ def current(state: Path, path: str | None = None) -> list[dict[str, Any]]:
                 first.pop(_identity(item), None)
             for item in info.get("new", []):
                 first[_identity(item)] = event.seq
-    return [
-        {**row, "first_seq": first.get(_identity(row), row["run_seq"])}
-        for row in rows
-        if latest.get(row["checker"]) == row["run_seq"] and (path is None or row["path"] == path)
-    ]
+    result = []
+    for row in rows:
+        if latest.get(row["checker"]) != row["run_seq"] or (
+            path is not None and row["path"] != path
+        ):
+            continue
+        first_seq = first.get(_identity(row))
+        if first_seq is None:
+            first_seq = int(row["run_seq"])
+        result.append(
+            {
+                **row,
+                "first_seq": first_seq,
+                "baseline": first_seq <= baselines.get(row["checker"], 0),
+            }
+        )
+    return result
 
 
 def _execute(
@@ -494,6 +550,7 @@ def run(
                     ],
                 )
             conn.commit()
+            _baselines(store)
         return {"seq": seq, "checkers": results}
     finally:
         lock.release()

@@ -95,7 +95,7 @@ def problems(state: Path, root: Path | None = None) -> list[dict[str, Any]]:
     with Store(db_path(state)) as store:
         events = store.events_since(0)
     for diagnostic in current(state):
-        if diagnostic["severity"] != "error":
+        if diagnostic["severity"] != "error" or diagnostic["baseline"]:
             continue
         key = "static:" + "|".join(
             str(diagnostic.get(field) or "") for field in ("checker", "path", "code", "message")

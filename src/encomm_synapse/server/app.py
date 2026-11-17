@@ -236,6 +236,12 @@ def create_app(
 
         return current(state_dir, path)
 
+    @app.post("/api/checks/reset-baseline")
+    def reset_checks_baseline() -> dict[str, Any]:
+        from encomm_synapse.checks.runner import reset_baseline
+
+        return {"checkers": reset_baseline(state_dir)}
+
     @app.get("/api/runtime")
     def runtime_errors() -> list[dict[str, Any]]:
         from encomm_synapse.live.runtime import errors

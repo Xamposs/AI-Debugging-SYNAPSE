@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from encomm_synapse.graph.indexer import Indexer
-from encomm_synapse.model import Event
+from encomm_synapse.model import Event, Node
 from encomm_synapse.paths import db_path
 from encomm_synapse.store import Store
 from encomm_synapse.view.aggregate import build_view, clear_cache
@@ -96,3 +96,38 @@ def test_cache_returns_the_same_view_until_the_graph_is_indexed_again(tmp_path: 
     assert [(node["id"], node["layer"]) for node in rebuilt["nodes"]] == [
         (node["id"], node["layer"]) for node in first["nodes"]
     ]
+
+
+def test_package_labels_strip_common_prefix_and_preserve_ids(tmp_path: Path) -> None:
+    root, state = tmp_path / "repo", tmp_path / "state"
+    for package in ("analysis", "metrics"):
+        directory = root / "src" / "main" / "java" / "io" / "flowforge" / package
+        directory.mkdir(parents=True)
+        (directory / "sample.py").write_text("def f(): pass\n", encoding="utf-8")
+    Indexer(root, state).index()
+    nodes = _nodes(build_view(state, "packages"))
+    assert {node["label"] for node in nodes.values()} == {"analysis", "metrics"}
+    assert set(nodes) == {
+        "src/main/java/io/flowforge/analysis",
+        "src/main/java/io/flowforge/metrics",
+    }
+
+
+def test_package_labels_separate_java_source_roots() -> None:
+    from encomm_synapse.view.aggregate import _package_labels
+
+    members: dict[str, list[Node]] = {
+        name: []
+        for name in (
+            "src/main/java/io/flowforge",
+            "src/main/java/io/flowforge/analysis",
+            "src/main/java/io/flowforge/metrics",
+            "src/test/java/io/flowforge",
+            "examples/demo/src/main/java/example",
+        )
+    }
+    labels = _package_labels(members)
+    assert labels["src/main/java/io/flowforge"] == "flowforge"
+    assert labels["src/main/java/io/flowforge/analysis"] == "analysis"
+    assert labels["src/main/java/io/flowforge/metrics"] == "metrics"
+    assert labels["src/test/java/io/flowforge"] == "io/flowforge"

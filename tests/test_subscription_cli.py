@@ -112,7 +112,10 @@ def test_prompt_uses_stdin_and_empty_workdir(
     state = tmp_path / "state"
     assert cli.complete(provider, "x" * 60000, state, 10) == "done"
     actual = json.loads(observed.read_text(encoding="utf-8"))
-    assert actual["prompt"] == "x" * 60000
+    assert (
+        actual["prompt"]
+        == ("Answer only; do not run tools.\n\n" if preset == "gemini" else "") + "x" * 60000
+    )
     assert actual["files"] == []
     assert Path(actual["cwd"]).is_relative_to(state)
     assert "x" * 100 not in " ".join(actual["argv"])
@@ -129,6 +132,7 @@ def test_prompt_uses_stdin_and_empty_workdir(
     elif preset == "gemini":
         assert actual["argv"][:2] == ["-p", ""]
         assert actual["argv"][actual["argv"].index("--approval-mode") + 1] == "plan"
+        assert "--skip-trust" in actual["argv"]
         assert actual["argv"][actual["argv"].index("-o") + 1] == "json"
     else:
         assert actual["argv"][:2] == ["-p", ""]
