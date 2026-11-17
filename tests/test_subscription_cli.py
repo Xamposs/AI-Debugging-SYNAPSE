@@ -23,14 +23,52 @@ def test_npm_launcher_uses_node_directly_on_windows(
 ) -> None:
     launcher = tmp_path / "codex.cmd"
     launcher.touch()
-    entry = tmp_path / "node_modules" / "@openai" / "codex" / "bin" / "codex.js"
+    package_root = tmp_path / "node_modules" / "@openai" / "codex"
+    entry = package_root / "bin" / "codex.js"
     entry.parent.mkdir(parents=True)
     entry.touch()
+    (package_root / "package.json").write_text(
+        json.dumps({"bin": {"codex": "bin/codex.js"}}), encoding="utf-8"
+    )
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(
         shutil, "which", lambda name, **_kwargs: str(launcher) if name == "codex" else "node.exe"
     )
     assert cli.executable("codex") == ["node.exe", str(entry)]
+
+
+@pytest.mark.parametrize(
+    ("preset", "scope", "package", "entry_path"),
+    [
+        ("gemini", "@google", "gemini-cli", "bundle/gemini.js"),
+        ("qwen", "@qwen-code", "qwen-code", "cli-entry.js"),
+    ],
+)
+def test_npm_launcher_reads_current_gemini_and_qwen_bin_entries(
+    preset: str,
+    scope: str,
+    package: str,
+    entry_path: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    launcher = tmp_path / f"{preset}.cmd"
+    launcher.touch()
+    package_root = tmp_path / "node_modules" / scope / package
+    package_root.mkdir(parents=True)
+    entry = package_root / entry_path
+    entry.parent.mkdir(parents=True, exist_ok=True)
+    entry.touch()
+    (package_root / "package.json").write_text(
+        json.dumps({"bin": {preset: entry_path}}), encoding="utf-8"
+    )
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(
+        cli,
+        "resolve_tool",
+        lambda name: [str(launcher)] if name == preset else ["node.exe"],
+    )
+    assert cli.executable(preset) == ["node.exe", str(entry.resolve())]
 
 
 def test_claude_status_exposes_identity_but_not_other_fields(
@@ -51,9 +89,11 @@ def test_claude_status_exposes_identity_but_not_other_fields(
     }
 
 
-@pytest.mark.parametrize("preset", ["codex", "claude"])
+@pytest.mark.parametrize("preset", ["codex", "claude", "gemini", "qwen"])
 def test_prompt_uses_stdin_and_empty_workdir(
-    preset: Literal["codex", "claude"], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    preset: Literal["codex", "claude", "gemini", "qwen"],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     script = tmp_path / "fake.py"
     observed = tmp_path / "observed.json"
@@ -82,10 +122,19 @@ def test_prompt_uses_stdin_and_empty_workdir(
         assert "shell_tool" in actual["argv"]
         assert "view_image" in actual["argv"]
         assert 'web_search="disabled"' in actual["argv"]
-    else:
+    elif preset == "claude":
         assert "--safe-mode" in actual["argv"]
         assert "--tools" in actual["argv"]
         assert actual["argv"][actual["argv"].index("--tools") + 1] == ""
+    elif preset == "gemini":
+        assert actual["argv"][:2] == ["-p", ""]
+        assert actual["argv"][actual["argv"].index("--approval-mode") + 1] == "plan"
+        assert actual["argv"][actual["argv"].index("-o") + 1] == "json"
+    else:
+        assert actual["argv"][:2] == ["-p", ""]
+        assert actual["argv"][actual["argv"].index("--approval-mode") + 1] == "plan"
+        assert "--safe-mode" in actual["argv"]
+        assert actual["argv"][actual["argv"].index("--max-tool-calls") + 1] == "0"
 
 
 def test_missing_unsupported_and_plain_output(
@@ -98,10 +147,63 @@ def test_missing_unsupported_and_plain_output(
         cli.complete(provider, "hello", tmp_path, 1)
     assert cli._answer("plain answer", "claude") == "plain answer"
     monkeypatch.setattr(cli, "executable", lambda _preset: [sys.executable])
-    for preset in ("gemini", "qwen"):
-        candidate = Provider(kind="cli", cli=preset, base_url="", model="example")
-        with pytest.raises(cli.CliError, match="tool isolation"):
-            cli.complete(candidate, "hello", tmp_path, 1)
+
+
+@pytest.mark.parametrize(
+    ("preset", "credential_path"),
+    [
+        ("gemini", Path(".gemini") / "oauth_creds.json"),
+        ("qwen", Path(".qwen") / "oauth_creds.json"),
+    ],
+)
+def test_oauth_status_checks_credential_existence_only(
+    preset: str,
+    credential_path: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(cli, "executable", lambda _preset: ["official-cli"])
+    monkeypatch.setattr(Path, "home", lambda *_args: tmp_path)
+    assert cli.status(preset) == {"installed": True, "connected": False}
+    credential = tmp_path / credential_path
+    credential.parent.mkdir(parents=True)
+    credential.write_text("not read by SYNAPSE", encoding="utf-8")
+    assert cli.status(preset) == {"installed": True, "connected": True}
+
+
+@pytest.mark.parametrize("preset", ["gemini", "qwen"])
+def test_interactive_login_uses_only_explicit_visible_terminal(
+    preset: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[list[str], dict[str, object]]] = []
+    finished = threading.Event()
+
+    class FakeProcess:
+        stdout = None
+        returncode = 0
+
+        def wait(self, timeout: float | None = None) -> int:
+            finished.set()
+            return 0
+
+    monkeypatch.setattr(cli.sys, "platform", "win32")
+    monkeypatch.setattr(cli, "executable", lambda _preset: ["official-cli"])
+    monkeypatch.setattr(cli, "_environment", lambda: {})
+
+    def fake_popen(command: list[str], **options: object) -> FakeProcess:
+        calls.append((command, options))
+        return FakeProcess()
+
+    monkeypatch.setattr(cli.proc, "popen", fake_popen)
+    jobs.reopen(tmp_path)
+    assert cli.login(preset, tmp_path)["started"] is True
+    assert finished.wait(timeout=3)
+    assert calls == [
+        (
+            ["official-cli"],
+            {"long_job": True, "visible": True, "login_terminal": True, "env": {}},
+        )
+    ]
 
 
 def test_login_reports_device_code_without_disclosing_other_output(

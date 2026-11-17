@@ -12,9 +12,9 @@ const presets = {
   "Mistral": ["openai", "https://api.mistral.ai/v1", "mistral-small-latest"],
   "xAI": ["openai", "https://api.x.ai/v1", "grok-3-mini"],
   "Z.AI GLM Coding Plan": ["openai", "https://api.z.ai/api/coding/paas/v4", "glm-5"],
-  "ChatGPT / Codex subscription": ["cli", "", "gpt-5.6-terra", "codex"],
+  "ChatGPT / Codex subscription": ["cli", "", "gpt-6-astra", "codex"],
   "Claude subscription": ["cli", "", "sonnet", "claude"],
-  "Gemini subscription": ["cli", "", "gemini-2.5-flash", "gemini"],
+  "Gemini subscription": ["cli", "", "gemini-3.5-flash", "gemini"],
   "Qwen subscription": ["cli", "", "qwen3-coder-plus", "qwen"],
   "Local (Ollama / LM Studio)": ["openai", "http://127.0.0.1:11434/v1", ""],
 };
@@ -54,11 +54,18 @@ function setChoices(models, preferred) {
   const select = llmField("model-select");
   select.replaceChildren();
   for (const model of models) select.add(new Option(model, model));
+  select.add(new Option("Add custom model…", "__custom_model__"));
   if (preferred && models.includes(preferred)) select.value = preferred;
   else if (models.length) select.selectedIndex = 0;
-  if (select.value) llmField("model").value = select.value;
+  else select.value = "__custom_model__";
+  llmField("model").value = select.value === "__custom_model__" ? "" : select.value;
 }
 llmField("model-select").addEventListener("change", () => {
+  if (llmField("model-select").value === "__custom_model__") {
+    llmField("model").value = "";
+    llmField("model").focus();
+    return;
+  }
   llmField("model").value = llmField("model-select").value;
   const choice = localChoices.find((item) => item.model === llmField("model-select").value);
   if (choice) llmField("url").value = choice.url;
@@ -99,6 +106,10 @@ async function accountStatus() {
   if (!preset) return null;
   const result = await llmRequest(`api/llm/cli/${preset}`);
   llmField("account-status").textContent = !result.installed ? `Install ${preset}: ${result.install}` : result.connected === true ? (result.identity ? `Connected as ${result.identity}` : "Connected") : result.connected === false ? "Not signed in" : result.message;
+  if (result.connected === true && llmConfig) {
+    llmConfig = await llmRequest("api/llm");
+    llmRender();
+  }
   accountCopy = result.code || (!result.installed ? result.install : "");
   llmField("account-copy").hidden = !accountCopy;
   if (result.code) llmField("account-status").textContent += ` · Code: ${result.code}`;
@@ -139,7 +150,10 @@ async function findModels() {
       if (localChoices.length) llmField("url").value = localChoices[0].url;
       llmStatus.textContent = localChoices.length ? "Local models found." : "No local models found; enter a model name.";
     } else {
-      const result = await llmRequest("api/llm/models", postJson(draftBody()));
+      const preset = presets[selectedProvider];
+      const result = preset[0] === "cli"
+        ? await llmRequest(`api/llm/cli/${preset[3]}/models`)
+        : await llmRequest("api/llm/models", postJson(draftBody()));
       setChoices(result.models, llmField("model").value);
       llmStatus.textContent = result.models.length ? "Choose a model or enter a name." : "No models returned; enter a model name.";
     }
@@ -178,7 +192,12 @@ function explainMode() { llmField("mode-explanation").textContent = modeText[llm
 llmField("mode").addEventListener("change", explainMode);
 
 function providerGroup(provider) {
-  if (provider.cli) return provider.cli;
+  if (provider.cli) return {
+    codex: "ChatGPT / Codex subscription",
+    claude: "Claude subscription",
+    gemini: "Gemini subscription",
+    qwen: "Qwen subscription",
+  }[provider.cli] || provider.cli;
   const preset = Object.keys(presets).find((key) => presets[key][1] && presets[key][1] === provider.base_url);
   if (preset) return preset;
   try { return new URL(provider.base_url).host || provider.kind; } catch (error) { return provider.kind; }
@@ -229,7 +248,17 @@ function llmRender() {
   }
   for (const role of ["a", "b", "arbiter"]) {
     const select = llmField(`role-${role}`); select.replaceChildren(new Option("None", ""));
-    for (const name of Object.keys(llmConfig.providers)) select.add(new Option(name, name));
+    const groups = new Map();
+    for (const [name, provider] of Object.entries(llmConfig.providers)) {
+      const group = providerGroup(provider);
+      if (!groups.has(group)) groups.set(group, []);
+      groups.get(group).push(name);
+    }
+    for (const [label, names] of groups) {
+      const group = document.createElement("optgroup"); group.label = label;
+      for (const name of names) group.append(new Option(name, name));
+      select.append(group);
+    }
     select.value = llmConfig.roles[role] || "";
   }
   llmField("mode").value = llmConfig.default_mode || (llmConfig.roles.arbiter ? "pair_arbiter" : llmConfig.roles.b ? "pair" : "single");
@@ -306,6 +335,10 @@ async function refreshAccounts() {
       row.connect.disabled = false;
     } catch (error) { row.status.textContent = "Could not check account"; }
   }));
+  if (llmConfig) {
+    try { llmConfig = await llmRequest("api/llm"); llmRender(); }
+    catch (error) { llmStatus.textContent = error.message; }
+  }
 }
 llmField("zai").addEventListener("click", () => chooseProvider("Z.AI GLM Coding Plan"));
 for (const name of Object.keys(presets).filter((item) => presets[item][0] !== "cli" && item !== "Z.AI GLM Coding Plan")) {

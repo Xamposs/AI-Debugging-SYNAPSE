@@ -27,6 +27,7 @@ from encomm_synapse.checks.service import CheckService
 from encomm_synapse.graph.indexer import Indexer
 from encomm_synapse.live import LiveIndexer
 from encomm_synapse.live.runtime import RuntimeService
+from encomm_synapse.llm.accounts import is_account_preset, sync_account
 from encomm_synapse.llm.client import LlmError, complete
 from encomm_synapse.llm.config import load_config as load_llm_config
 from encomm_synapse.llm.config import merge_masks, public_config, redact, secrets
@@ -408,7 +409,22 @@ def create_hub_app(
 
         if preset not in INSTALL:
             raise HTTPException(status_code=404, detail="unknown CLI")
-        return login_status(preset)
+        result = login_status(preset)
+        if result.get("connected") is True and is_account_preset(preset):
+            sync_account(preset, config_dir, connected=True)
+        return result
+
+    @app.get("/api/llm/cli/{preset}/models")
+    def cli_models(preset: str) -> dict[str, list[str]]:
+        from encomm_synapse.llm.cli import INSTALL
+        from encomm_synapse.llm.cli import models as list_cli_models
+
+        if preset not in INSTALL:
+            raise HTTPException(status_code=404, detail="unknown CLI")
+        try:
+            return {"models": list_cli_models(preset)}
+        except (OSError, ValueError, TypeError) as exc:
+            raise HTTPException(status_code=502, detail="model discovery failed") from exc
 
     @app.post("/api/llm/cli/{preset}/login")
     def cli_login(preset: str) -> dict[str, Any]:

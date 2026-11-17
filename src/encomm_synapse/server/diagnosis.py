@@ -15,6 +15,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 
 from encomm_synapse.diagnosis.consensus import SYSTEM_RULES, diagnose
 from encomm_synapse.diagnosis.context import project_instructions
+from encomm_synapse.llm.accounts import ACCOUNT_LABELS
 from encomm_synapse.llm.config import load_config, mode_options, redact, secrets, select_mode
 from encomm_synapse.llm.project_ai import ProjectAI, resolve_project_ai, save_project_ai
 from encomm_synapse.paths import db_path, default_config_dir
@@ -189,16 +190,9 @@ def install_diagnosis_api(app: FastAPI, service: DiagnosisService) -> None:
                     "id": redact(name, hidden),
                     "model": redact(provider.model, hidden),
                     "provider": redact(
-                        (
-                            {
-                                "codex": "Codex",
-                                "claude": "Claude",
-                                "gemini": "Gemini",
-                                "qwen": "Qwen",
-                            }.get(provider.cli, provider.cli)
-                            if provider.cli
-                            else (urlsplit(provider.base_url).hostname or provider.kind)
-                        ),
+                        ACCOUNT_LABELS.get(provider.cli, provider.cli)
+                        if provider.cli
+                        else (urlsplit(provider.base_url).hostname or provider.kind),
                         hidden,
                     ),
                 }

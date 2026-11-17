@@ -28,14 +28,27 @@ INSTALL = {
     "qwen": "npm i -g @qwen-code/qwen-code",
 }
 MODELS = {
-    "codex": ["gpt-5.6-terra", "gpt-5.6-sol"],
+    "codex": [
+        "gpt-5.6-terra",
+        "gpt-5.6-sol",
+        "gpt-6-astra",
+        "gpt-5.6-luna",
+        "gpt-daybreak-blue-latest",
+        "gpt-daybreak-red-latest",
+        "gpt-5.5",
+        "gpt-5.4",
+        "gpt-5.4-mini",
+        "gpt-5.2",
+        "codex-auto-review",
+    ],
     "claude": ["sonnet", "opus", "haiku"],
-    "gemini": ["gemini-2.5-pro", "gemini-2.5-flash"],
+    "gemini": ["gemini-3.5-flash", "gemini-2.5-pro", "gemini-3.1-flash-lite", "auto"],
     "qwen": ["qwen3-coder-plus", "qwen3-coder-flash"],
 }
 
 _login_lock = threading.Lock()
 _logins: dict[str, dict[str, Any]] = {}
+_INTERACTIVE_LOGINS = ("claude", "gemini", "qwen")
 
 
 class CliError(RuntimeError):
@@ -49,7 +62,7 @@ def _environment() -> dict[str, str]:
 
 
 def models(preset: str) -> list[str]:
-    """Use the installed Codex catalog when available, otherwise curated defaults."""
+    """Use a local CLI catalog when available, otherwise curated defaults."""
     command = executable(preset)
     if preset == "codex" and command:
         try:
@@ -66,6 +79,25 @@ def models(preset: str) -> list[str]:
                 item["slug"] for item in entries if isinstance(item, dict) and item.get("slug")
             ]
             if result.returncode == 0 and names and all(isinstance(name, str) for name in names):
+                return names
+        except (OSError, ValueError, TypeError, subprocess.TimeoutExpired):
+            pass
+    if preset == "gemini" and command:
+        try:
+            result = proc.run(
+                command + ["--list-models"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                env=_environment(),
+                timeout=10,
+            )
+            output = (
+                result.stdout.decode("utf-8", errors="replace")
+                if isinstance(result.stdout, bytes)
+                else result.stdout
+            )
+            names = list(dict.fromkeys(re.findall(r"\b(?:auto|gemini-[A-Za-z0-9.-]+)\b", output)))
+            if result.returncode == 0 and names:
                 return names
         except (OSError, ValueError, TypeError, subprocess.TimeoutExpired):
             pass
@@ -90,17 +122,27 @@ def executable(preset: str) -> list[str] | None:
             )
             if native.is_file():
                 return [str(native)]
-        package_entries = {
-            "codex": ("@openai", "codex", "bin", "codex.js"),
-            "claude": ("@anthropic-ai", "claude-code", "cli.js"),
-            "gemini": ("@google", "gemini-cli", "dist", "index.js"),
-            "qwen": ("@qwen-code", "qwen-code", "dist", "index.js"),
+        package_paths = {
+            "codex": ("@openai", "codex"),
+            "claude": ("@anthropic-ai", "claude-code"),
+            "gemini": ("@google", "gemini-cli"),
+            "qwen": ("@qwen-code", "qwen-code"),
         }
         node_command = resolve_tool("node")
         node = node_command[0] if node_command else None
-        entry = path.parent.joinpath("node_modules", *package_entries[preset])
-        if node and entry.is_file():
-            return [node, str(entry)]
+        package_root = path.parent.joinpath("node_modules", *package_paths[preset])
+        if node:
+            try:
+                metadata = json.loads((package_root / "package.json").read_text(encoding="utf-8"))
+                bin_value = metadata.get("bin") if isinstance(metadata, dict) else None
+                target = bin_value.get(preset) if isinstance(bin_value, dict) else bin_value
+                if isinstance(target, str) and target:
+                    root = package_root.resolve()
+                    entry = (package_root / target).resolve()
+                    if entry.is_relative_to(root) and entry.is_file():
+                        return [node, str(entry)]
+            except (OSError, ValueError):
+                pass
         # Never pass a diagnosis or arbitrary arguments through a Windows shell shim.
         return None
     return [str(path)]
@@ -111,6 +153,15 @@ def status(preset: str) -> dict[str, Any]:
     command = executable(preset)
     if command is None:
         return {"installed": False, "connected": False, "install": INSTALL[preset]}
+    credential_files = {
+        "gemini": Path(".gemini") / "oauth_creds.json",
+        "qwen": Path(".qwen") / "oauth_creds.json",
+    }
+    if preset in credential_files:
+        return {
+            "installed": True,
+            "connected": (Path.home() / credential_files[preset]).is_file(),
+        }
     args = {"codex": ["login", "status"], "claude": ["auth", "status", "--json"]}.get(preset)
     if args is None:
         return {"installed": True, "connected": None, "message": "Use Test to check sign-in."}
@@ -141,21 +192,38 @@ def login(preset: str, state: Path) -> dict[str, Any]:
     command = executable(preset)
     if command is None:
         return {"started": False, "message": f"Install with: {INSTALL[preset]}"}
-    if preset not in {"codex", "claude"}:
+    if preset not in {"codex", "claude", "gemini", "qwen"}:
         return {"started": False, "message": "Sign in with the official CLI in a terminal."}
-    if preset == "claude" and sys.platform != "win32":
-        return {"started": False, "message": "Run claude auth login in your terminal."}
+    if preset in _INTERACTIVE_LOGINS and sys.platform != "win32":
+        return {
+            "started": False,
+            "message": "Run this CLI's sign-in in a visible Windows terminal.",
+        }
     with _login_lock:
         existing = _logins.get(preset)
         if existing and existing.get("running"):
             return dict(existing)
+        if preset in _INTERACTIVE_LOGINS and any(
+            _logins.get(other, {}).get("running")
+            for other in _INTERACTIVE_LOGINS
+            if other != preset
+        ):
+            return {
+                "started": False,
+                "message": "Another interactive CLI sign-in is already running.",
+            }
         record: dict[str, Any] = {"started": True, "running": True, "url": None, "code": None}
         _logins[preset] = record
 
     def work() -> None:
-        args = ["login", "--device-auth"] if preset == "codex" else ["auth", "login", "--claudeai"]
+        args = {
+            "codex": ["login", "--device-auth"],
+            "claude": ["auth", "login", "--claudeai"],
+            "gemini": [],
+            "qwen": [],
+        }[preset]
         try:
-            if preset == "claude":
+            if preset in _INTERACTIVE_LOGINS:
                 process = proc.popen(
                     command + args,
                     long_job=True,
@@ -254,9 +322,6 @@ def complete(provider: Provider, prompt: str, state: Path, timeout: float) -> st
         raise CliError(f"CLI unavailable. Install with: {INSTALL[preset]}")
     if not re.fullmatch(r"[A-Za-z0-9_.:/+-]{1,200}", provider.model):
         raise CliError("Invalid CLI model name.")
-    # Fail closed for providers whose installed capabilities have not been verified.
-    if preset in {"gemini", "qwen"}:
-        raise CliError("This CLI cannot yet be run with verified tool isolation.")
     if preset == "codex":
         args = [
             "exec",
@@ -304,7 +369,7 @@ def complete(provider: Provider, prompt: str, state: Path, timeout: float) -> st
             provider.model,
             "-",
         ]
-    else:
+    elif preset == "claude":
         args = [
             "-p",
             "--model",
@@ -317,6 +382,31 @@ def complete(provider: Provider, prompt: str, state: Path, timeout: float) -> st
             "--strict-mcp-config",
             "--no-session-persistence",
             "--no-chrome",
+        ]
+    elif preset == "gemini":
+        args = [
+            "-p",
+            "",
+            "--approval-mode",
+            "plan",
+            "-o",
+            "json",
+            "-m",
+            provider.model,
+        ]
+    else:
+        args = [
+            "-p",
+            "",
+            "--approval-mode",
+            "plan",
+            "--safe-mode",
+            "--max-tool-calls",
+            "0",
+            "-o",
+            "json",
+            "-m",
+            provider.model,
         ]
     work_root = state / "cli-work"
     work_root.mkdir(parents=True, exist_ok=True)

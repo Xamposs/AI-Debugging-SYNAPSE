@@ -10,6 +10,7 @@ const aiExplanations = {
   pair_arbiter: "Two models investigate; a referee resolves disagreements.",
   panel: "Three models investigate and review the failure.",
 };
+const accountPresets = ["codex", "claude", "gemini", "qwen"];
 
 function aiSummary(data) {
   if (!data.mode || !data.roles.a) return "Add a model first";
@@ -45,6 +46,7 @@ function renderAiChoices() {
 }
 
 window.refreshProjectAi = async () => {
+  await Promise.all(accountPresets.map((preset) => fetch(`/api/llm/cli/${preset}`).catch(() => null)));
   const response = await fetch("api/ai");
   if (!response.ok) throw new Error("Could not load project AI settings.");
   aiData = await response.json();
