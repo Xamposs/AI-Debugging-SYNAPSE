@@ -19,7 +19,11 @@ change, test, failure and suspiciousness signals. Architecture: `docs/decisions/
    grammars. LLM requests may go only to endpoints the user configured (or, for "Find local
    models", to `127.0.0.1`), and only when a diagnosis is requested, auto-diagnosis is switched
    on, or the user explicitly presses an action that needs it (Test, list models, find local
-   models). Nothing contacts a model in the background on its own. API keys never enter a repository,
+   models). Nothing contacts a model in the background on its own. The user may also ask
+   SYNAPSE to install a provider's **official** command-line tool (`@openai/codex`,
+   `@anthropic-ai/claude-code`, `@google/gemini-cli`, `@qwen-code/qwen-code`) with npm: only after
+   an explicit confirmation that shows the exact command, never automatically, and never any
+   other package. Signing in is done by that tool, which owns the tokens. API keys never enter a repository,
    a log, an event or a report. The server binds to `127.0.0.1` only. The UI loads no CDN.
 3. **Windows is first-class.** Use `pathlib`. Node identities always use POSIX relative
    paths. `subprocess` with argument lists, never `shell=True`. No POSIX-only APIs.

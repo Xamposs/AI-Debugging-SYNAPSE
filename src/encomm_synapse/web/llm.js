@@ -110,7 +110,7 @@ llmField("account-copy").addEventListener("click", () => navigator.clipboard.wri
 llmField("connect").addEventListener("click", async () => {
   try {
     let current = await accountStatus();
-    if (!current || !current.installed || current.connected) return;
+    if (!current || !current.installed) return;
     const preset = presets[selectedProvider][3];
     current = await llmRequest(`api/llm/cli/${preset}/login`, {method: "POST"});
     if (!current.started) { llmField("account-status").textContent = current.message; return; }
@@ -240,14 +240,82 @@ function llmRender() {
 }
 llmField("search").addEventListener("input", () => { if (llmConfig) llmRender(); });
 
-for (const name of Object.keys(presets)) {
+const subscriptionNames = Object.keys(presets).filter((name) => presets[name][0] === "cli");
+const accountRows = new Map();
+for (const name of subscriptionNames) {
+  const preset = presets[name][3];
+  const row = document.createElement("div"); row.className = "account-row";
+  const title = document.createElement("strong"); title.textContent = name;
+  const status = document.createElement("span"); status.className = "account-state"; status.textContent = "Checking…"; status.setAttribute("aria-live", "polite");
+  const connect = document.createElement("button"); connect.type = "button"; connect.className = "btn primary"; connect.textContent = "Connect"; connect.disabled = true;
+  connect.addEventListener("click", async () => {
+    try {
+      const current = await llmRequest(`api/llm/cli/${preset}`);
+      if (!current.installed) { await installAccount(preset); return; }
+      await chooseProvider(name); llmField("connect").click();
+    } catch (error) { status.textContent = error.message; }
+  });
+  const cancel = document.createElement("button"); cancel.type = "button"; cancel.className = "btn"; cancel.textContent = "Cancel"; cancel.hidden = true;
+  cancel.addEventListener("click", () => llmRequest(`api/llm/cli/${preset}/install/cancel`, {method: "POST"}));
+  const nodeLink = document.createElement("a"); nodeLink.href = "https://nodejs.org/"; nodeLink.target = "_blank"; nodeLink.rel = "noopener noreferrer"; nodeLink.textContent = "Open"; nodeLink.hidden = true;
+  const remove = document.createElement("button"); remove.type = "button"; remove.className = "btn"; remove.textContent = "Remove";
+  const instructions = document.createElement("span"); instructions.hidden = true;
+  const copy = document.createElement("button"); copy.type = "button"; copy.className = "btn"; copy.textContent = "Copy"; copy.hidden = true;
+  const commands = {codex: "codex logout", claude: "claude auth logout", qwen: "/logout"};
+  remove.addEventListener("click", () => {
+    const command = commands[preset];
+    instructions.textContent = command ? (preset === "qwen" ? `In Qwen Code: ${command}` : command) : "Use the Gemini CLI's sign-out command; see its help.";
+    instructions.hidden = false; copy.hidden = !command;
+  });
+  copy.addEventListener("click", () => navigator.clipboard.writeText(commands[preset]));
+  row.append(title, status, connect, cancel, nodeLink, remove, instructions, copy); llmField("accounts").append(row);
+  accountRows.set(preset, {status, connect, cancel, nodeLink});
+}
+async function installAccount(preset) {
+  const row = accountRows.get(preset);
+  let info = await llmRequest(`api/llm/cli/${preset}/install`);
+  if (!info.npm_available) { row.status.textContent = "Install Node.js LTS from nodejs.org"; row.nodeLink.hidden = false; return; }
+  let command = info.command; let userPrefix = Boolean(info.user_prefix);
+  while (true) {
+    if (!window.confirm(`SYNAPSE will run: ${command} — Continue?`)) return;
+    info = await llmRequest(`api/llm/cli/${preset}/install`, postJson(JSON.stringify({confirmed_command: command, user_prefix: userPrefix})));
+    if (!info.started) { row.status.textContent = info.message || "Could not start installation"; return; }
+    row.connect.disabled = true; row.cancel.hidden = false;
+    do {
+      row.status.textContent = `Installing… ${info.output_lines || 0} progress lines`;
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      info = await llmRequest(`api/llm/cli/${preset}/install`);
+    } while (info.running);
+    row.connect.disabled = false; row.cancel.hidden = true;
+    if (info.phase === "permission" && info.retry_command) { command = info.retry_command; userPrefix = true; continue; }
+    if (info.phase !== "installed") { row.status.textContent = `Installation ${info.phase || "failed"}`; return; }
+    await refreshAccounts();
+    const name = subscriptionNames.find((item) => presets[item][3] === preset);
+    if (name) { await chooseProvider(name); llmField("connect").click(); }
+    return;
+  }
+}
+async function refreshAccounts() {
+  await Promise.all(subscriptionNames.map(async (name) => {
+    const preset = presets[name][3]; const row = accountRows.get(preset);
+    row.status.textContent = "Checking…"; row.connect.disabled = true;
+    try {
+      const result = await llmRequest(`api/llm/cli/${preset}`);
+      row.status.textContent = !result.installed ? "Not installed" : result.connected === true ? `Connected ✓${result.identity ? ` ${result.identity}` : ""}` : result.connected === false ? "Not signed in" : "Sign-in status unavailable";
+      row.connect.textContent = !result.installed ? "Install and connect" : result.connected === true ? "Reconnect" : "Connect";
+      row.connect.disabled = false;
+    } catch (error) { row.status.textContent = "Could not check account"; }
+  }));
+}
+llmField("zai").addEventListener("click", () => chooseProvider("Z.AI GLM Coding Plan"));
+for (const name of Object.keys(presets).filter((item) => presets[item][0] !== "cli" && item !== "Z.AI GLM Coding Plan")) {
   const button = document.createElement("button"); button.type = "button"; button.className = "model-card";
   button.textContent = name === localName ? `${name} · Find local models` : name;
   button.addEventListener("click", () => chooseProvider(name));
   llmField("cards").append(button);
 }
 window.openModels = async () => {
-  try { llmConfig = await llmRequest("api/llm"); llmRender(); }
+  try { llmConfig = await llmRequest("api/llm"); llmRender(); await refreshAccounts(); }
   catch (error) { llmStatus.textContent = "Could not load settings."; }
 };
 llmField("close").addEventListener("click", () => { location.hash = "#/"; });

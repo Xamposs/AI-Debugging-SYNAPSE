@@ -28,7 +28,7 @@ def test_npm_launcher_uses_node_directly_on_windows(
     entry.touch()
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(
-        shutil, "which", lambda name: str(launcher) if name == "codex" else "node.exe"
+        shutil, "which", lambda name, **_kwargs: str(launcher) if name == "codex" else "node.exe"
     )
     assert cli.executable("codex") == ["node.exe", str(entry)]
 

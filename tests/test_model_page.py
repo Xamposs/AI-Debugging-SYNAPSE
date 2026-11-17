@@ -57,6 +57,12 @@ def test_models_page_offers_cards_and_explicit_actions(tmp_path: Path) -> None:
         page = client.get("/").text
         script = client.get("/static/llm.js").text
         assert "Add a model" in page
+        assert page.index("Saved models") < page.index("Connect an account")
+        assert page.index("Connect an account") < page.index("Use an API key instead")
+        assert '<details id="llm-api-options">' in page
+        assert "Z.AI GLM Coding Plan" in page
+        assert "subscriptionNames" in script
+        assert "Install and connect" in script
         assert "Models per diagnosis" in page
         assert "Find local models" in script
         assert "api/llm/models" in script

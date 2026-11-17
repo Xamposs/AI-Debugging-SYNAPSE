@@ -1377,6 +1377,9 @@ dialog#add-dialog::backdrop {
 .model-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 8px; margin-bottom: 16px; }
 .model-card { padding: 14px; border: 1px solid var(--line); border-radius: 6px; color: var(--txt); background: #121b29; cursor: pointer; text-align: left; }
 .model-card:hover { border-color: #f0a64a; }
+.account-row { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding: 10px 0; border-bottom: 1px solid var(--line); }
+.account-row strong { flex: 1 1 200px; }
+.account-row .account-state { color: var(--mut); min-width: 160px; }
 .map-hint { margin: 0; padding: 3px 20px; color: var(--mut); font-size: 12px; }
 .project-info { padding: 3px 20px; color: var(--mut); font-size: 12px; }
 .explorer-panel, .source-panel { position: absolute; top: 12px; bottom: 12px; z-index: 7; background: #111925; border: 1px solid #344358; border-radius: 6px; overflow: auto; }

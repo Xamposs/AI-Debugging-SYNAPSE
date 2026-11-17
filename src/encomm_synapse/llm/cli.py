@@ -6,8 +6,8 @@ The provider owns authentication. Prompts are sent over a private pipe, never ar
 from __future__ import annotations
 
 import json
+import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -18,6 +18,7 @@ from typing import Any
 
 from encomm_synapse import jobs, proc
 from encomm_synapse.llm.config import Provider
+from encomm_synapse.runner.adapters import independent_node_path, resolve_tool
 from encomm_synapse.runner.run import _kill_tree
 
 INSTALL = {
@@ -41,6 +42,12 @@ class CliError(RuntimeError):
     """The official client could not be run safely or return an answer."""
 
 
+def _environment() -> dict[str, str]:
+    env = dict(os.environ)
+    env["PATH"] = independent_node_path()
+    return env
+
+
 def models(preset: str) -> list[str]:
     """Use the installed Codex catalog when available, otherwise curated defaults."""
     command = executable(preset)
@@ -50,6 +57,7 @@ def models(preset: str) -> list[str]:
                 command + ["debug", "models", "--bundled"],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
+                env=_environment(),
                 timeout=10,
             )
             data = json.loads(result.stdout)
@@ -66,10 +74,10 @@ def models(preset: str) -> list[str]:
 
 def executable(preset: str) -> list[str] | None:
     """Resolve only a fixed official executable, never an arbitrary user command."""
-    found = shutil.which(preset)
+    found = resolve_tool(preset)
     if not found:
         return None
-    path = Path(found)
+    path = Path(found[0])
     if sys.platform == "win32" and path.suffix.lower() in {".cmd", ".bat", ".ps1"}:
         if preset == "claude":
             native = (
@@ -88,7 +96,8 @@ def executable(preset: str) -> list[str] | None:
             "gemini": ("@google", "gemini-cli", "dist", "index.js"),
             "qwen": ("@qwen-code", "qwen-code", "dist", "index.js"),
         }
-        node = shutil.which("node")
+        node_command = resolve_tool("node")
+        node = node_command[0] if node_command else None
         entry = path.parent.joinpath("node_modules", *package_entries[preset])
         if node and entry.is_file():
             return [node, str(entry)]
@@ -107,7 +116,11 @@ def status(preset: str) -> dict[str, Any]:
         return {"installed": True, "connected": None, "message": "Use Test to check sign-in."}
     try:
         result = proc.run(
-            command + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10
+            command + args,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=10,
+            env=_environment(),
         )
     except (OSError, subprocess.TimeoutExpired):
         return {"installed": True, "connected": False, "message": "Could not check sign-in."}
@@ -144,7 +157,11 @@ def login(preset: str, state: Path) -> dict[str, Any]:
         try:
             if preset == "claude":
                 process = proc.popen(
-                    command + args, long_job=True, visible=True, login_terminal=True
+                    command + args,
+                    long_job=True,
+                    visible=True,
+                    login_terminal=True,
+                    env=_environment(),
                 )
             else:
                 process = proc.popen(
@@ -152,6 +169,7 @@ def login(preset: str, state: Path) -> dict[str, Any]:
                     long_job=True,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
+                    env=_environment(),
                 )
             jobs.register(process, state)
             try:
@@ -311,6 +329,7 @@ def complete(provider: Provider, prompt: str, state: Path, timeout: float) -> st
                 prompt_stdin=True,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                env=_environment(),
             )
         except OSError as exc:
             raise CliError(f"Could not start CLI: {type(exc).__name__}") from None

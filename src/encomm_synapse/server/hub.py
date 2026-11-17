@@ -418,6 +418,50 @@ def create_hub_app(
             raise HTTPException(status_code=404, detail="unknown CLI")
         return login(preset, config_dir)
 
+    @app.get("/api/llm/cli/{preset}/install")
+    def cli_install_status(preset: str) -> dict[str, Any]:
+        from encomm_synapse.llm import install
+
+        if preset not in install.PACKAGES:
+            raise HTTPException(status_code=404, detail="unknown CLI")
+        prefer_prefix = preset in {"gemini", "qwen"}
+        return {
+            "npm_available": install.npm_executable() is not None,
+            "command": install.command(preset, config_dir, user_prefix=prefer_prefix),
+            "user_prefix": prefer_prefix,
+            **install.progress(preset, config_dir),
+        }
+
+    @app.post("/api/llm/cli/{preset}/install")
+    def cli_install(preset: str, body: dict[str, Any]) -> dict[str, Any]:
+        from encomm_synapse.llm import install
+
+        if preset not in install.PACKAGES:
+            raise HTTPException(status_code=404, detail="unknown CLI")
+        resolved = config_dir.resolve()
+        if any(
+            resolved.is_relative_to(Path(project.path).resolve()) for project in registry.list()
+        ):
+            raise HTTPException(status_code=400, detail="configuration is inside a project")
+        confirmed = body.get("confirmed_command")
+        user_prefix = body.get("user_prefix", False)
+        if not isinstance(confirmed, str) or not isinstance(user_prefix, bool):
+            raise HTTPException(status_code=400, detail="explicit confirmation required")
+        if preset in {"gemini", "qwen"} and not user_prefix:
+            raise HTTPException(status_code=400, detail="SYNAPSE user prefix required")
+        try:
+            return install.start(preset, config_dir, confirmed, user_prefix=user_prefix)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="confirmation does not match") from exc
+
+    @app.post("/api/llm/cli/{preset}/install/cancel")
+    def cli_install_cancel(preset: str) -> dict[str, Any]:
+        from encomm_synapse.llm import install
+
+        if preset not in install.PACKAGES:
+            raise HTTPException(status_code=404, detail="unknown CLI")
+        return install.cancel(preset, config_dir)
+
     @app.get("/api/llm/models/{provider_name}")
     def provider_models(provider_name: str) -> dict[str, object]:
         try:

@@ -96,7 +96,13 @@
       <div class="dialog-body">
         <p id="llm-status" aria-live="polite"></p>
         <h3>Saved models</h3><input id="llm-search" type="search" placeholder="Search models" aria-label="Search saved models" /><div id="llm-providers"></div>
-        <h3>Add a model</h3><div id="llm-cards" class="model-cards"></div>
+        <h3>Connect an account</h3>
+        <p>Uses your subscription's usage limits, shared with your own use of this tool.</p>
+        <div id="llm-accounts"></div>
+        <button type="button" class="model-card" id="llm-zai">Z.AI GLM Coding Plan · use a key</button>
+        <details id="llm-api-options"><summary>Use an API key instead</summary>
+          <h3>Add a model</h3><div id="llm-cards" class="model-cards"></div>
+        </details>
         <div id="llm-editor" class="llm-fields" hidden>
           <h4 id="llm-provider-title"></h4>
           <div id="llm-account" hidden>

@@ -85,10 +85,48 @@ class Adapter:
         return result
 
 
-def resolve_tool(name: str) -> list[str] | None:
-    """Locate one executable, including Windows executable and command shims."""
-    found = shutil.which(name)
-    return [found] if found is not None else None
+def outside_hermes(path: str) -> bool:
+    """Reject paths inside the Hermes installation and profile trees."""
+    roots = [Path.home() / ".hermes"]
+    if os.environ.get("LOCALAPPDATA"):
+        roots.append(Path(os.environ["LOCALAPPDATA"]) / "hermes")
+    try:
+        resolved = Path(path).resolve()
+        return not any(resolved.is_relative_to(root.resolve()) for root in roots)
+    except OSError:
+        return False
+
+
+def independent_node_path() -> str:
+    """Search system Node before non-Hermes PATH entries."""
+    paths = [item for item in os.get_exec_path() if item and outside_hermes(item)]
+    if os.environ.get("PROGRAMFILES"):
+        paths.insert(0, str(Path(os.environ["PROGRAMFILES"]) / "nodejs"))
+    return os.pathsep.join(paths)
+
+
+def resolve_tool(name: str, config_dir: Path | None = None) -> list[str] | None:
+    """Locate a tool, including official CLIs installed in the user prefix."""
+    controlled = {"node", "npm", "codex", "claude", "gemini", "qwen"}
+    if name in controlled:
+        found = shutil.which(name, path=independent_node_path())
+        if found is not None and not outside_hermes(found):
+            found = None
+    else:
+        found = shutil.which(name)
+    if found is not None:
+        return [found]
+    if name not in controlled:
+        return None
+    from encomm_synapse.paths import default_config_dir
+
+    prefix = (config_dir or default_config_dir()) / "npm"
+    directory = prefix if sys.platform == "win32" else prefix / "bin"
+    for suffix in [".exe", ".cmd"] if sys.platform == "win32" else [""]:
+        candidate = directory / (name + suffix)
+        if candidate.is_file() and outside_hermes(str(candidate)):
+            return [str(candidate)]
+    return None
 
 
 def config_path(state_dir: Path) -> Path:
