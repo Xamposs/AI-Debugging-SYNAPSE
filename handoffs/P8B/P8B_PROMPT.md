@@ -26,7 +26,7 @@ in tests; target read-only; events append-only; no `skip`, `xfail`, `noqa`, `typ
 
 ## §0 Preflight (read-only)
 
-1. `git log -1 --format=%s` → `P9: first-use fixes` (P9 ran before P8B; read `handoffs/P9/P9_REPORT.md` too and keep its rules: no blocking work on the event loop, every subprocess through `proc.py`).
+1. `git log -1 --format=%s` → `P9B: subscriptions, per-project models, layout, project picking` (P9 and P9B ran before P8B; read `handoffs/P9/P9_REPORT.md` and `handoffs/P9B/P9B_REPORT.md` too and keep its rules: no blocking work on the event loop, every subprocess through `proc.py`).
 2. `git status --short` → empty.
 3. `uv run pytest` passes.
 
