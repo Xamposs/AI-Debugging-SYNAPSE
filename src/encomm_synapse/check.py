@@ -9,11 +9,13 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from pathlib import Path
 from typing import Any
 
+from encomm_synapse import proc
 from encomm_synapse.analysis import current_test_state, select_tests
 from encomm_synapse.graph.indexer import SKIP_DIRS, Indexer
 from encomm_synapse.live import LiveIndexer
@@ -121,29 +123,37 @@ def _remove_stopped_lock(state: Path, run_id: str, timeout: float) -> None:
 
 def _run_worker(root: Path, state: Path, selection: list[str], deadline: float) -> dict[str, Any]:
     run_id = uuid.uuid4().hex[:16]
-    command = [sys.executable, "-m", "encomm_synapse.check"]
+    if state.resolve().is_relative_to(root.resolve()):
+        raise ValueError("worker state must be outside the target")
+    state.mkdir(parents=True, exist_ok=True)
+    descriptor, filename = tempfile.mkstemp(prefix="check-request-", suffix=".json", dir=state)
+    request_file = Path(filename)
+    command = [sys.executable, "-m", "encomm_synapse.check", filename]
     environment = os.environ.copy()
     environment["PYTHONDONTWRITEBYTECODE"] = "1"
-    process = subprocess.Popen(
-        command,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        env=environment,
-        start_new_session=os.name != "nt",
-    )
-    request = json.dumps(
-        {"root": str(root), "state": str(state), "selection": selection, "run_id": run_id}
-    ).encode()
     try:
-        output, _errors = process.communicate(
-            request, timeout=max(0.001, deadline - time.monotonic())
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as stream:
+            json.dump(
+                {"root": str(root), "state": str(state), "selection": selection, "run_id": run_id},
+                stream,
+            )
+        process = proc.popen(
+            command,
+            long_job=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=environment,
+            start_new_session=os.name != "nt",
         )
-    except subprocess.TimeoutExpired:
-        _kill_tree(process)
-        process.communicate()
-        _remove_stopped_lock(state, run_id, load_config(state).timeout_s)
-        return {"error": "check timed out", "run_id": run_id}
+        try:
+            output, _errors = process.communicate(timeout=max(0.001, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            _kill_tree(process)
+            process.communicate()
+            _remove_stopped_lock(state, run_id, load_config(state).timeout_s)
+            return {"error": "check timed out", "run_id": run_id}
+    finally:
+        request_file.unlink(missing_ok=True)
     if process.returncode != 0:
         return {"error": "test worker failed", "run_id": run_id}
     try:
@@ -377,7 +387,7 @@ def check(
 def _worker() -> None:
     """Execute a selected run in a killable child process."""
     try:
-        request = json.load(sys.stdin)
+        request = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
         summary = TestRunner(Path(request["root"]), Path(request["state"])).run(
             trigger="check", run_id=request["run_id"], selection=request["selection"]
         )

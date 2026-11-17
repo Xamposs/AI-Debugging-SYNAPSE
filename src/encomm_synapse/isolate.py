@@ -280,7 +280,7 @@ def isolate(
     for seq, name, digest in versions:
         if seq <= red:
             at_red[name] = digest
-    candidates = _discover(root)
+    candidates = _discover(root, state)
     observed = _source_snapshot(root, sorted(set(at_red) | set(candidates)))
     for name, content in observed.items():
         if name not in at_red:
@@ -391,7 +391,7 @@ def isolate(
             return "fail" if matched else "unresolved"
 
         result = ddmin(len(hunks), trial, budget)
-        if _source_snapshot(root, sorted(set(at_red) | set(_discover(root)))) != observed:
+        if _source_snapshot(root, sorted(set(at_red) | set(_discover(root, state)))) != observed:
             result["proven"] = False
             result["unresolved"].append({"reason": "target changed during isolation"})
         with Store(db_path(state)) as store:

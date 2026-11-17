@@ -1,6 +1,7 @@
 """Background app endpoint security and lifecycle tests."""
 
 import socket
+import time
 from pathlib import Path
 
 import pytest
@@ -58,7 +59,12 @@ def test_background_start_reuses_server_and_skips_occupied_port() -> None:
             assert app_launcher.launch(port, True, "default") == 0
             assert app_launcher.read_instance(paths.default_config_dir()) == first
         finally:
+            started = time.monotonic()
             assert app_launcher.stop() == 0
+            assert time.monotonic() - started < 1
+        deadline = time.monotonic() + 10
+        while (paths.default_config_dir() / "hub.json").exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
         assert app_launcher.read_instance(paths.default_config_dir()) is None
         assert not (paths.default_config_dir() / "hub.json").exists()
 

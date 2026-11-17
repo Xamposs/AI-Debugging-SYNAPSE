@@ -26,7 +26,7 @@ def sync_shadow(root: Path, state_dir: Path) -> Path:
     except (OSError, ValueError):
         previous = set()
     current: set[str] = set()
-    for name in _discover(root):
+    for name in _discover(root, state_dir):
         rel = PurePosixPath(name)
         if rel.is_absolute() or ".." in rel.parts:
             continue

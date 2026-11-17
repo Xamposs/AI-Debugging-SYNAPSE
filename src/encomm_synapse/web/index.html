@@ -8,18 +8,31 @@
     <link rel="stylesheet" href="static/styles.css" />
   </head>
   <body>
-    <header class="topbar">
-      <a class="back" id="back-projects" href="/" hidden>← Projects</a>
+    <nav class="global-nav" id="global-nav" aria-label="Main navigation">
       <span class="brand">// SYNAPSE</span>
+      <a class="btn" href="/#/" target="_top">Projects</a>
+      <strong id="nav-project">Project</strong>
+      <a class="btn" href="/#/setup" target="_top">Setup</a>
+      <a class="btn" href="/#/models" target="_top">Models</a>
+      <button type="button" class="btn" id="notifications-open">Notifications</button>
+      <button type="button" class="btn danger quit" id="quit-synapse">Quit SYNAPSE</button>
+    </nav>
+    <header class="topbar">
       <h1><span id="repo-name">repository</span> <span class="accent">map</span></h1>
       <div class="tests" aria-label="Test runner">
         <span class="testpill none" id="test-pill">no runner</span>
         <span class="coverage" id="test-last"></span>
-        <button class="btn" id="test-run" type="button">Run tests</button>
-        <button class="btn" id="test-map" type="button">Map tests</button>
+        <button class="btn" id="test-run" type="button" aria-haspopup="true" aria-expanded="false">Run tests</button>
+        <div class="test-menu" id="test-menu" hidden>
+          <button type="button" data-run="affected"><b>Affected tests</b><small>Run tests related to recent changes.</small></button>
+          <button type="button" data-run="failed"><b>Failed tests</b><small>Run currently failing tests again.</small></button>
+          <button type="button" data-run="full"><b>Full suite</b><small id="full-run-detail">Run every test.</small></button>
+          <button type="button" data-run="map"><b>Map tests</b><small>Run tests and map their coverage.</small></button>
+          <span id="run-feedback" role="status"></span>
+        </div>
         <button class="btn" id="diagnose-open" type="button">Diagnose</button>
         <button class="btn" id="runtime-open" type="button">Runtime settings</button>
-        <button class="auto" id="test-auto" type="button" aria-pressed="false">auto</button>
+        <button class="auto" id="test-auto" type="button" aria-pressed="false">Auto-run affected tests</button>
         <span class="coverage" id="coverage">coverage 0 tests</span>
       </div>
       <div class="live" aria-live="polite">
@@ -28,6 +41,13 @@
       </div>
     </header>
 
+    <section class="run-progress" id="run-progress" hidden aria-live="polite">
+      <span id="run-progress-text">Starting tests…</span>
+      <progress id="run-progress-bar"></progress>
+      <span id="run-current"></span>
+      <button type="button" class="btn danger" id="test-cancel">Cancel</button>
+    </section>
+
     <section class="timeline" aria-label="Test run timeline">
       <span class="timeline-label">RUNS</span>
       <div class="timeline-marks" id="timeline-marks"></div>
@@ -35,9 +55,11 @@
     </section>
 
     <p id="missing-grammars" class="grammar-warning" hidden></p>
+    <details class="project-info"><summary>Project info</summary><p id="unmapped-data">Data and markup files are listed in Explorer; they are not mapped as code.</p></details>
     <nav class="boards" id="boards" aria-label="Repository boards"></nav>
 
     <div class="crumbs" id="crumbs" aria-label="View level"></div>
+    <p class="map-hint">Double-click a package to open it · Esc to go back</p>
 
     <div class="stats">
       <span><b id="stat-files">0</b>files</span>
@@ -50,6 +72,16 @@
 
     <main id="map">
       <canvas id="canvas" aria-label="Repository map"></canvas>
+
+      <section class="explorer-panel" id="explorer-panel">
+        <div class="explorer-head"><strong>Explorer</strong><button class="btn" id="explorer-toggle" type="button" aria-expanded="true">Collapse</button></div>
+        <div id="explorer-body"><input id="explorer-filter" type="search" placeholder="Filter files and symbols" aria-label="Filter files and symbols" /><div id="explorer-tree" aria-live="polite">Loading files…</div></div>
+      </section>
+      <section class="source-panel" id="source-panel" hidden>
+        <div class="explorer-head"><strong id="source-title">Source</strong><button class="btn" id="source-close" type="button">×</button></div>
+        <div id="source-links"></div><div id="source-status" role="status"></div>
+        <button class="btn" id="source-previous" type="button" hidden>Load previous</button><div id="source-lines" class="source-lines"></div><button class="btn" id="source-more" type="button" hidden>Load more</button>
+      </section>
 
       <aside class="panel left">
         <input
@@ -88,6 +120,7 @@
           <button type="button" data-q="0.5">More</button>
           <button type="button" data-q="1">Every line</button>
         </div>
+        <p id="drawn-explanation">Shows the strongest connections.</p>
         <h4>WHAT IT IS</h4>
         <div class="legend">
           <i class="swatch-dot" style="color: #f0a64a"></i><span>package</span>
@@ -168,8 +201,21 @@
       </div>
     </dialog>
 
+    <dialog id="notifications-dialog">
+      <div class="dialog-head"><span>NOTIFICATIONS</span><button type="button" id="notifications-close" aria-label="Close">×</button></div>
+      <div class="dialog-body" id="notification-options">
+        <label><input type="checkbox" data-kind="regression" /> New regressions and test problems</label><br />
+        <label><input type="checkbox" data-kind="static" /> Static errors</label><br />
+        <label><input type="checkbox" data-kind="runtime" /> Runtime errors</label><br />
+        <label><input type="checkbox" data-kind="diagnosis" /> Finished diagnoses</label><br />
+        <button type="button" class="btn" id="notifications-permission">Enable browser notifications</button>
+      </div>
+    </dialog>
+
     <script src="static/app.js"></script>
+    <script src="static/explorer.js"></script>
     <script src="static/diagnosis.js"></script>
     <script src="static/hub-notifications.js"></script>
+    <script src="static/navigation.js"></script>
   </body>
 </html>

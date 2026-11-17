@@ -38,10 +38,14 @@ def install_http_guard(app: FastAPI, allowed_hosts: Sequence[str]) -> None:
     async def reject_foreign_origin(
         request: Request, call_next: Callable[[Request], Awaitable[Response]]
     ) -> Response:
-        if request.method in UNSAFE_METHODS:
+        if request.method in UNSAFE_METHODS or request.url.path.endswith(
+            ("/api/source", "/api/explorer")
+        ):
             origin = request.headers.get("origin")
             host = request.headers.get("host")
-            if origin_refused(origin, host, allowed_hosts):
+            if request.headers.get("sec-fetch-site") == "cross-site" or origin_refused(
+                origin, host, allowed_hosts
+            ):
                 return JSONResponse({"detail": "origin not allowed"}, status_code=403)
         return await call_next(request)
 

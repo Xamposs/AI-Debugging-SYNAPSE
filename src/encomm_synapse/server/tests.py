@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from pathlib import Path
@@ -59,7 +62,10 @@ class TestService:
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._run_id: str | None = None
+        self._trigger: str | None = None
+        self._started_at: float | None = None
         self._selection: list[str] | None = None
+        self._runner: TestRunner | None = None
         self._timer: threading.Timer | None = None
         self._pending_after = False
         self._pending_ids: set[str] = set()
@@ -91,6 +97,9 @@ class TestService:
             running = self._thread is not None and self._thread.is_alive()
             run_id = self._run_id if running else None
             selection = list(self._selection) if running and self._selection else None
+            runner = self._runner if running else None
+            trigger = self._trigger if running else None
+            started_at = self._started_at if running else None
         config = self.config()
         adapter = self.adapter()
         adapters = detect_adapters(self.root, config)
@@ -100,9 +109,25 @@ class TestService:
         triaged = triage_failures(self.state_dir, self.root)
         with Store(db_path(self.state_dir)) as store:
             coverage_tests, coverage_nodes = store.coverage_counts()
+            last = store.latest_event("test.run.finished")
+            changed = any(
+                event.type == "node.changed"
+                for event in store.events_since(last.seq if last is not None else 0)
+            )
+        progress = runner.progress() if runner is not None else None
+        if running and progress is None and started_at is not None:
+            progress = {
+                "run_id": run_id,
+                "done": 0,
+                "total": None,
+                "current": None,
+                "elapsed_ms": int((time.monotonic() - started_at) * 1000),
+                "cancelling": runner._cancelled.is_set() if runner is not None else False,
+            }
         return {
             "running": running,
             "run_id": run_id,
+            "trigger": trigger,
             "adapter": adapter.name if adapter is not None else None,
             "adapters": [
                 {"name": item.name, "mode": item.mode, "available": item.available}
@@ -115,7 +140,10 @@ class TestService:
             "coverage_nodes": coverage_nodes,
             "failing": sum(1 for item in triaged if item["triage"] != "flaky"),
             "known_tests": tests_now.known_tests,
+            "recent_changes": changed,
             "last_run": self.last_run(),
+            "last_full_run": self.last_full_run(),
+            "progress": progress,
         }
 
     def failures(self) -> list[dict[str, Any]]:
@@ -128,7 +156,44 @@ class TestService:
         """Return the payload of the newest ``test.run.finished`` event."""
         with Store(db_path(self.state_dir)) as store:
             event = store.latest_event("test.run.finished")
-        return event.payload if event is not None else None
+        return {**event.payload, "finished_at": event.ts} if event is not None else None
+
+    def last_full_run(self) -> dict[str, Any] | None:
+        with Store(db_path(self.state_dir)) as store:
+            rows = store._db().execute(
+                "SELECT ts, payload FROM events WHERE type = ? ORDER BY seq DESC",
+                ("test.run.finished",),
+            )
+            for row in rows:
+                payload = json.loads(row["payload"])
+                if (
+                    payload.get("trigger") in {"manual", "full", "map"}
+                    and not payload.get("selection")
+                    and not payload.get("cancelled")
+                ):
+                    return {**payload, "finished_at": row["ts"]}
+        return None
+
+    def selected(self, kind: str) -> list[str]:
+        with Store(db_path(self.state_dir)) as store:
+            if kind == "failed":
+                return sorted(
+                    test_id
+                    for test_id, status in store.test_statuses().items()
+                    if status in {"failed", "error"}
+                )
+            last = store.latest_event("test.run.finished")
+            events = store.events_since(last.seq if last is not None else 0)
+        changed = sorted(
+            {
+                str(change["id"])
+                for event in events
+                if event.type == "node.changed"
+                for change in event.payload.get("changes", [])
+                if isinstance(change, dict) and isinstance(change.get("id"), str)
+            }
+        )
+        return select_tests(self.state_dir, changed).test_ids if changed else []
 
     def results(self, run_id: str | None = None) -> list[dict[str, Any]]:
         """Return the ``test.result`` payloads of ``run_id`` (default: the last run)."""
@@ -159,26 +224,30 @@ class TestService:
                 raise RunBusy(RUN_BUSY)
             run_id = uuid.uuid4().hex[:16]
             chosen = list(selection) if selection else None
+            runner = TestRunner(self.root, self.state_dir)
             thread = threading.Thread(
                 target=self._work,
-                args=(trigger, run_id, chosen),
+                args=(trigger, run_id, chosen, runner),
                 name=f"synapse-tests-{run_id}",
                 daemon=True,
             )
             self._thread = thread
             self._run_id = run_id
+            self._trigger = trigger
+            self._started_at = time.monotonic()
             self._selection = chosen
+            self._runner = runner
             thread.start()
         return run_id
 
-    def _work(self, trigger: str, run_id: str, selection: list[str] | None) -> None:
+    def _work(
+        self, trigger: str, run_id: str, selection: list[str] | None, runner: TestRunner
+    ) -> None:
         pending = False
         try:
             try:
-                TestRunner(self.root, self.state_dir).run(
-                    trigger=trigger, run_id=run_id, selection=selection
-                )
-                if self.on_finished is not None:
+                runner.run(trigger=trigger, run_id=run_id, selection=selection)
+                if self.on_finished is not None and not runner._cancelled.is_set():
                     self.on_finished()
             except RunBusyError:
                 if trigger == "auto" and selection:
@@ -193,7 +262,10 @@ class TestService:
             with self._lock:
                 self._thread = None
                 self._run_id = None
+                self._trigger = None
+                self._started_at = None
                 self._selection = None
+                self._runner = None
                 pending = self._pending_after
                 self._pending_after = False
         if pending and self.auto_run():
@@ -266,13 +338,25 @@ class TestService:
             store.append_event(event_type, payload)
 
     def stop(self) -> None:
-        """Cancel a pending auto-run timer; a running run is left to finish."""
+        """Cancel pending automatic work and any active test process tree."""
         with self._lock:
             timer, self._timer = self._timer, None
+            runner = self._runner
             self._pending_after = False
             self._pending_ids.clear()
         if timer is not None:
             timer.cancel()
+        if runner is not None:
+            runner.cancel()
+
+    def cancel(self) -> bool:
+        with self._lock:
+            runner = self._runner
+        if runner is None:
+            return False
+        runner._cancelled.set()
+        threading.Thread(target=runner.cancel, name="synapse-test-cancel", daemon=True).start()
+        return True
 
 
 def update_config(service: TestService, body: UpdateConfig) -> dict[str, Any]:
@@ -296,14 +380,24 @@ def install_test_api(app: FastAPI, service: TestService) -> None:
 
     @app.post("/api/tests/run")
     def run_tests(trigger: str = "manual") -> JSONResponse:
-        choice = "map" if trigger == "map" else "manual"
+        if trigger not in {"manual", "full", "map", "affected", "failed"}:
+            raise HTTPException(status_code=400, detail="unknown test selection")
+        selection = service.selected(trigger) if trigger in {"affected", "failed"} else None
+        if selection == []:
+            raise HTTPException(status_code=400, detail=f"no {trigger} tests to run")
         try:
-            run_id = service.start(choice)
+            run_id = service.start(trigger, selection)
         except NoAdapter as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except RunBusy as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return JSONResponse({"run_id": run_id}, status_code=202)
+
+    @app.post("/api/tests/cancel")
+    async def cancel_tests() -> JSONResponse:
+        if not await asyncio.to_thread(service.cancel):
+            raise HTTPException(status_code=409, detail="no test run is active")
+        return JSONResponse({"status": "cancelling"}, status_code=202)
 
     @app.get("/api/tests/status")
     def tests_status() -> dict[str, Any]:

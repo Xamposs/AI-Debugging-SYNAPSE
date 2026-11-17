@@ -16,8 +16,10 @@ change, test, failure and suspiciousness signals. Architecture: `docs/decisions/
    copy or an out-of-source build directory under the state directory. Patches proposed by
    LLMs are applied and verified only in such copies; SYNAPSE never applies them to the target.
 2. **No network at runtime, with one exception.** `synapse grammars fetch` may download
-   grammars. LLM requests may go only to endpoints the user configured, and only when a
-   diagnosis is requested (or auto-diagnosis is switched on). API keys never enter a repository,
+   grammars. LLM requests may go only to endpoints the user configured (or, for "Find local
+   models", to `127.0.0.1`), and only when a diagnosis is requested, auto-diagnosis is switched
+   on, or the user explicitly presses an action that needs it (Test, list models, find local
+   models). Nothing contacts a model in the background on its own. API keys never enter a repository,
    a log, an event or a report. The server binds to `127.0.0.1` only. The UI loads no CDN.
 3. **Windows is first-class.** Use `pathlib`. Node identities always use POSIX relative
    paths. `subprocess` with argument lists, never `shell=True`. No POSIX-only APIs.

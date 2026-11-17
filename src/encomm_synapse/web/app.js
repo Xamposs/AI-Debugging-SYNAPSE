@@ -70,6 +70,11 @@ const state = {
     selection: null,
     coverageTests: 0,
     coverageNodes: 0,
+    progress: null,
+    trigger: null,
+    lastFull: null,
+    knownTests: 0,
+    recentChanges: false,
   },
   suspects: [],
   problems: [],
@@ -96,7 +101,6 @@ const failuresBody = document.getElementById("failures-body");
 const suspectsBody = document.getElementById("suspects-body");
 const testPill = document.getElementById("test-pill");
 const testRun = document.getElementById("test-run");
-const testMap = document.getElementById("test-map");
 const testAuto = document.getElementById("test-auto");
 const coverageLabel = document.getElementById("coverage");
 
@@ -147,6 +151,11 @@ function formatTime(ms) {
   const date = new Date(ms);
   const pad = (value) => String(value).padStart(2, "0");
   return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+function duration(ms) {
+  const seconds = Math.floor(Math.max(0, Number(ms) || 0) / 1000);
+  return seconds < 60 ? `${seconds} sec` : `${Math.floor(seconds / 60)} min`;
 }
 
 const colorCache = new Map();
@@ -551,7 +560,8 @@ function drawLabels(view, geo) {
       node.id === state.selected ||
       state.zoom >= LABEL_ZOOM;
     if (!show) continue;
-    const label = node.label.length > 34 ? `${node.label.slice(0, 31)}…` : node.label;
+    const shortLabel = node.label.length > 34 ? `${node.label.slice(0, 31)}…` : node.label;
+    const label = node.kind === "package" ? `${shortLabel} · ${node.files} files` : shortLabel;
     const offset = (geom.r + 8) / state.zoom;
     ctx.fillStyle = "rgba(230, 233, 239, .92)";
     ctx.fillText(label, geom.x + offset, geom.y + 1 / state.zoom);
@@ -707,6 +717,7 @@ async function loadGraph() {
     state.summary = data.summary || null;
     state.nodePaths = new Map((data.nodes || []).map((node) => [node.id, node.path]));
     setText("repo-name", state.root);
+    setText("nav-project", state.root);
     updateStats();
   } catch (error) {
     console.error("graph request failed", error);
@@ -778,7 +789,8 @@ async function loadFeed() {
 
 function updateStats() {
   const summary = state.summary || {};
-  const missing = (summary.missing_grammars || []).filter((item) => typeof item === "object" && item.files > 0);
+  const dataLanguages = new Set(["css", "csv", "diff", "html", "json", "markdown", "toml", "vimdoc", "yaml", "xml"]);
+  const missing = (summary.missing_grammars || []).filter((item) => typeof item === "object" && item.files > 0 && !dataLanguages.has(item.language));
   const banner = document.getElementById("missing-grammars");
   banner.hidden = missing.length === 0;
   if (missing.length) banner.textContent = `${missing.reduce((sum, item) => sum + item.files, 0)} files in ${missing.map((item) => item.language).join(", ")} are not mapped: run synapse grammars fetch`;
@@ -1315,20 +1327,34 @@ function renderTests() {
   const last = state.tests.lastRun;
   const failing = state.tests.failures.filter((failure) => failure.triage !== "flaky").length;
   let text = `${fmt(state.problems.length)} problems (${fmt(failing)} failing tests)`;
-  let lastText = "";
+  let lastText = "No tests run yet";
   let className = "testpill";
   className += failing ? " fail" : " pass";
   if (last) {
     const totals = last.totals || {};
     const failed = (totals.failed || 0) + (totals.errors || 0);
-    lastText = `last: ${last.trigger || "manual"} · ${failed ? `${fmt(failed)} failed` : `${fmt(totals.passed || 0)} passed`}`;
+    const age = last.finished_at ? ` · ${duration(Date.now() - Date.parse(last.finished_at))} ago` : "";
+    lastText = `Last run: ${fmt(totals.tests || 0)} tests, ${fmt(failed)} failed${age}`;
   }
-  if (state.tests.running) lastText = "tests · running…";
+  const progress = state.tests.progress || {};
+  const count = progress.total != null ? `${fmt(progress.done || 0)} / ${fmt(progress.total)}` : `${fmt(progress.done || 0)} tests`;
+  const names = {full: "full suite", manual: "full suite", map: "test map", failed: "failed tests", affected: "affected tests", auto: "affected tests"};
+  if (state.tests.running) lastText = `Running ${names[state.tests.trigger] || "tests"} — ${count} · ${duration(progress.elapsed_ms)}`;
   testPill.textContent = text;
   testPill.className = className;
   setText("test-last", lastText);
   testRun.disabled = state.tests.running;
-  testMap.disabled = state.tests.running;
+  document.getElementById("run-progress").hidden = !state.tests.running;
+  setText("run-progress-text", progress.cancelling ? "Cancelling…" : `${count} · ${duration(progress.elapsed_ms)}`);
+  setText("run-current", progress.current || "");
+  const progressBar = document.getElementById("run-progress-bar");
+  if (progress.total != null && progress.total > 0) {
+    progressBar.max = progress.total;
+    progressBar.value = progress.done || 0;
+  } else progressBar.removeAttribute("value");
+  const full = state.tests.lastFull;
+  setText("full-run-detail", `${fmt(state.tests.knownTests)} known tests${full ? ` · last full run ${duration(full.duration_ms)}` : ""}`);
+  document.querySelector('[data-run="affected"]').classList.toggle("default", state.tests.recentChanges);
   testAuto.classList.toggle("on", state.tests.autoRun);
   testAuto.setAttribute("aria-pressed", String(state.tests.autoRun));
   coverageLabel.textContent = `coverage ${fmt(state.tests.coverageTests)} tests`;
@@ -1336,6 +1362,12 @@ function renderTests() {
 }
 
 async function loadFailures() {
+  if (failuresInFlight) return failuresInFlight;
+  failuresInFlight = loadFailuresOnce();
+  try { await failuresInFlight; } finally { failuresInFlight = null; }
+}
+let failuresInFlight = null;
+async function loadFailuresOnce() {
   try {
     const response = await fetch("api/tests/failures");
     if (!response.ok) return;
@@ -1457,19 +1489,27 @@ function showRun(run) {
 }
 
 function applyStatus(status) {
+  const wasRunning = state.tests.running;
+  const hadStatus = state.tests.adapter !== null;
   state.tests.running = Boolean(status.running);
   state.tests.adapter = status.adapter || null;
   state.tests.autoRun = Boolean(status.auto_run);
   state.tests.lastRun = status.last_run || null;
+  state.tests.lastFull = status.last_full_run || null;
+  state.tests.knownTests = Number(status.known_tests) || 0;
+  state.tests.recentChanges = Boolean(status.recent_changes);
+  state.tests.progress = status.progress || null;
+  state.tests.trigger = status.trigger || null;
   state.tests.selection = Array.isArray(status.selection) ? status.selection : null;
   state.tests.coverageTests = Number(status.coverage_tests) || 0;
   state.tests.coverageNodes = Number(status.coverage_nodes) || 0;
   renderTests();
   if (state.tests.running) scheduleTestPoll();
-  loadFailures();
+  if (!hadStatus || (wasRunning && !state.tests.running)) loadFailures();
 }
 
 let testPoll = null;
+let statusInFlight = null;
 
 function scheduleTestPoll() {
   if (testPoll !== null) return;
@@ -1483,6 +1523,11 @@ function scheduleTestPoll() {
 }
 
 async function refreshStatus() {
+  if (statusInFlight) return statusInFlight;
+  statusInFlight = refreshStatusOnce();
+  try { await statusInFlight; } finally { statusInFlight = null; }
+}
+async function refreshStatusOnce() {
   try {
     const response = await fetch("api/tests/status");
     if (!response.ok) return;
@@ -1499,19 +1544,21 @@ async function loadTests() {
 
 async function startRun(trigger) {
   if (state.tests.running) return;
-  const query = trigger === "map" ? "?trigger=map" : "";
+  const query = `?trigger=${encodeURIComponent(trigger)}`;
   try {
     const response = await fetch(`api/tests/run${query}`, { method: "POST" });
     if (response.status === 202) {
       state.tests.running = true;
+      state.tests.trigger = trigger;
+      state.tests.progress = null;
       state.tests.selection = null;
       renderTests();
       scheduleTestPoll();
       return;
     }
     if (response.status === 400) {
-      state.tests.adapter = null;
-      renderTests();
+      const body = await response.json();
+      setText("run-feedback", body.detail || "Could not start tests.");
       return;
     }
     if (response.status === 409) {
@@ -1522,14 +1569,6 @@ async function startRun(trigger) {
   } catch (error) {
     console.error("test run request failed", error);
   }
-}
-
-async function runTests() {
-  await startRun("manual");
-}
-
-async function mapTests() {
-  await startRun("map");
 }
 
 async function toggleAuto() {
@@ -1604,9 +1643,15 @@ function handleEvent(event) {
   }
   if (event.type === "test.run.started") {
     state.tests.running = true;
+    state.tests.trigger = event.payload.trigger || "manual";
     state.tests.adapter = event.payload.adapter || state.tests.adapter;
     renderTests();
     scheduleTestPoll();
+    return;
+  }
+  if (event.type === "test.progress") {
+    state.tests.progress = event.payload || null;
+    renderTests();
     return;
   }
   if (event.type === "test.result") {
@@ -1620,7 +1665,8 @@ function handleEvent(event) {
   if (event.type === "test.run.finished") {
     state.tests.running = false;
     state.tests.selection = null;
-    state.tests.lastRun = event.payload || null;
+    state.tests.lastRun = {...event.payload, finished_at: event.ts};
+    state.tests.progress = null;
     renderTests();
     loadFailures();
     loadUntested();
@@ -1644,7 +1690,7 @@ function handleEvent(event) {
     addNoticeRow(
       event.seq,
       event.ts,
-      `selection skipped · ${fmt(payload.count || 0)} tests (${payload.source || "none"})`,
+      `selection skipped · ${fmt(payload.count || 0)} tests (${payload.reason || payload.source || "none"})`,
     );
     return;
   }
@@ -1777,10 +1823,17 @@ canvas.addEventListener("pointerup", (event) => {
   const rect = canvas.getBoundingClientRect();
   const hit = hitTest(event.clientX - rect.left, event.clientY - rect.top);
   if (hit) {
-    activate(hit);
+    state.selected = hit.id;
+    state.dirty = true;
   } else {
     closeDetail();
   }
+});
+
+canvas.addEventListener("dblclick", (event) => {
+  const rect = canvas.getBoundingClientRect();
+  const hit = hitTest(event.clientX - rect.left, event.clientY - rect.top);
+  if (hit) activate(hit);
 });
 
 canvas.addEventListener("pointerleave", () => {
@@ -1805,6 +1858,13 @@ document.addEventListener("keydown", (event) => {
     return;
   }
   if (event.key === "Escape") {
+    const menu = document.getElementById("test-menu");
+    if (!menu.hidden) {
+      menu.hidden = true;
+      testRun.setAttribute("aria-expanded", "false");
+      testRun.focus();
+      return;
+    }
     if (!detail.classList.contains("hidden")) {
       closeDetail();
       return;
@@ -1831,6 +1891,7 @@ document.getElementById("drawn").addEventListener("click", (event) => {
   const button = event.target.closest("button");
   if (!button) return;
   state.drawn = Number(button.dataset.q);
+  document.getElementById("drawn-explanation").textContent = state.drawn === 1 ? "Shows every connection." : state.drawn === 0.5 ? "Shows half of the strongest connections." : "Shows the strongest connections.";
   for (const other of document.querySelectorAll("#drawn button")) {
     other.classList.toggle("on", other === button);
   }
@@ -1879,11 +1940,40 @@ document.getElementById("suspects-toggle").addEventListener("click", () => {
 });
 
 testRun.addEventListener("click", () => {
-  runTests();
+  const menu = document.getElementById("test-menu");
+  menu.hidden = !menu.hidden;
+  testRun.setAttribute("aria-expanded", String(!menu.hidden));
+  if (!menu.hidden) menu.querySelector(state.tests.recentChanges ? '[data-run="affected"]' : '[data-run="full"]').focus();
+  setText("run-feedback", "");
 });
 
-testMap.addEventListener("click", () => {
-  mapTests();
+document.getElementById("test-menu").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-run]");
+  if (!button) return;
+  startRun(button.dataset.run).then(() => {
+    if (state.tests.running) {
+      document.getElementById("test-menu").hidden = true;
+      testRun.setAttribute("aria-expanded", "false");
+    }
+  });
+});
+
+document.addEventListener("click", (event) => {
+  const menu = document.getElementById("test-menu");
+  if (!menu.hidden && !menu.contains(event.target) && event.target !== testRun) {
+    menu.hidden = true;
+    testRun.setAttribute("aria-expanded", "false");
+  }
+});
+
+document.getElementById("test-cancel").addEventListener("click", async () => {
+  const button = document.getElementById("test-cancel");
+  button.disabled = true;
+  setText("run-progress-text", "Cancelling…");
+  try {
+    const response = await fetch("api/tests/cancel", {method: "POST"});
+    if (!response.ok) setText("run-progress-text", "Could not cancel the run.");
+  } finally { button.disabled = false; }
 });
 
 testAuto.addEventListener("click", () => {
@@ -1925,9 +2015,6 @@ function frame() {
 
 async function init() {
   resize();
-  if (location.pathname.startsWith("/p/")) {
-    document.getElementById("back-projects").hidden = false;
-  }
   renderBoards();
   renderCrumbs();
   updateStats();

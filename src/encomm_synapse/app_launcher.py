@@ -9,11 +9,11 @@ import logging.handlers
 import os
 import secrets
 import shutil
-import signal
 import socket
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -26,19 +26,19 @@ from typing import Any
 import uvicorn
 
 import encomm_synapse
-from encomm_synapse import paths
+from encomm_synapse import paths, proc
 from encomm_synapse.projects import ProjectRegistry
 from encomm_synapse.server.hub import create_hub_app
 
 
-def read_instance(config: Path) -> dict[str, Any] | None:
+def read_instance(config: Path, *, timeout: float = 1) -> dict[str, Any] | None:
     try:
         data = json.loads((config / "hub.json").read_text(encoding="utf-8"))
         port, token = int(data["port"]), str(data["token"])
         request = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/instance", headers={"X-Synapse-Token": token}
         )
-        with urllib.request.urlopen(request, timeout=1) as response:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             identity = json.load(response)
         if identity.get("app") == "synapse" and identity.get("pid") == data["pid"]:
             return dict(data)
@@ -92,12 +92,21 @@ def serve(port: int) -> int:
     sock.listen(128)
     actual_port = sock.getsockname()[1]
     token = secrets.token_urlsafe(32)
+
+    def request_shutdown() -> None:
+        def force_exit() -> None:
+            time.sleep(8)
+            os._exit(1)
+
+        threading.Thread(target=force_exit, name="synapse-hard-exit", daemon=True).start()
+        server.should_exit = True
+
     server = uvicorn.Server(
         uvicorn.Config(
             create_hub_app(
                 config,
                 instance_token=token,
-                request_shutdown=lambda: setattr(server, "should_exit", True),
+                request_shutdown=request_shutdown,
             ),
             host="127.0.0.1",
             port=actual_port,
@@ -150,7 +159,7 @@ def _focus_window(config: Path) -> bool:
         "} | ForEach-Object { $_.ProcessId }"
     )
     try:
-        result = subprocess.run(
+        result = proc.run(
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
             env=env,
             capture_output=True,
@@ -211,8 +220,9 @@ def open_window(url: str, browser: str, config: Path) -> None:
                 candidates.append(str(Path(os.environ[var]) / vendor / "Application" / exe))
         for candidate in candidates:
             if candidate and Path(candidate).is_file():
-                subprocess.Popen(
+                proc.popen(
                     [candidate, f"--app={url}", f"--user-data-dir={config / 'app-profile'}"],
+                    visible=True,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
@@ -221,9 +231,9 @@ def open_window(url: str, browser: str, config: Path) -> None:
 
 
 @contextlib.contextmanager
-def _launch_lock(config: Path) -> Iterator[None]:
+def _launch_lock(config: Path, *, timeout: float = 20) -> Iterator[None]:
     """Serialize discovery and startup with a crash-released SQLite transaction."""
-    with contextlib.closing(sqlite3.connect(config / "hub-lock.db", timeout=20)) as connection:
+    with contextlib.closing(sqlite3.connect(config / "hub-lock.db", timeout=timeout)) as connection:
         connection.execute("BEGIN IMMEDIATE")
         try:
             yield
@@ -247,20 +257,13 @@ def _launch_locked(port: int, no_window: bool, browser: str, config: Path) -> in
         pythonw = interpreter.with_name("pythonw.exe")
         if sys.platform == "win32" and pythonw.is_file():
             interpreter = pythonw
-        flags = 0
-        if sys.platform == "win32":
-            flags = (
-                subprocess.CREATE_NO_WINDOW
-                | subprocess.DETACHED_PROCESS
-                | subprocess.CREATE_NEW_PROCESS_GROUP
-            )
         with (config / "hub.log").open("ab") as log:
-            subprocess.Popen(
+            proc.popen(
                 [str(interpreter), "-m", "encomm_synapse", "_app-server", "--port", str(port)],
+                long_job=True,
                 stdin=subprocess.DEVNULL,
                 stdout=log,
                 stderr=log,
-                creationflags=flags,
                 start_new_session=sys.platform != "win32",
             )
         deadline = time.monotonic() + 15
@@ -281,14 +284,20 @@ def _launch_locked(port: int, no_window: bool, browser: str, config: Path) -> in
 def stop() -> int:
     config = paths.default_config_dir()
     config.mkdir(parents=True, exist_ok=True)
-    with _launch_lock(config):
-        return _stop_locked(config)
+    try:
+        with _launch_lock(config, timeout=0.1):
+            return _stop_locked(config)
+    except sqlite3.OperationalError:
+        print("error: hub is busy; retry stopping", file=sys.stderr)
+        return 1
 
 
 def _stop_locked(config: Path) -> int:
-    instance = read_instance(config)
+    instance = read_instance(config, timeout=0.15)
     if instance is None:
-        (config / "hub.json").unlink(missing_ok=True)
+        if (config / "hub.json").exists():
+            print("error: hub could not be verified; retry stopping", file=sys.stderr)
+            return 1
         print("not running")
         return 0
     pid = int(instance["pid"])
@@ -301,11 +310,9 @@ def _stop_locked(config: Path) -> int:
         kernel = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
         kernel.OpenProcess.restype = wintypes.HANDLE
-        kernel.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
         kernel.CloseHandle.argtypes = [wintypes.HANDLE]
-        kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
         handle = kernel.OpenProcess(0x00100001, False, pid)
-        if not handle or read_instance(config) != instance:
+        if not handle or read_instance(config, timeout=0.15) != instance:
             if handle:
                 kernel.CloseHandle(handle)
             print("error: cannot verify hub process", file=sys.stderr)
@@ -316,30 +323,17 @@ def _stop_locked(config: Path) -> int:
             method="POST",
             headers={"X-Synapse-Token": instance["token"]},
         )
-        with (
-            contextlib.suppress(OSError, urllib.error.URLError),
-            urllib.request.urlopen(request, timeout=3),
-        ):
-            pass
+        try:
+            with urllib.request.urlopen(request, timeout=0.25):
+                pass
+        except (OSError, urllib.error.URLError):
+            print("error: hub did not accept shutdown; retry", file=sys.stderr)
+            return 1
         file = config / "hub.json"
-        deadline = time.monotonic() + 15
+        deadline = time.monotonic() + 0.35
         while time.monotonic() < deadline and file.exists():
             time.sleep(0.1)
-        if file.exists():
-            if kernel is not None and handle:
-                if not kernel.TerminateProcess(handle, 1):
-                    print("error: could not stop hub process", file=sys.stderr)
-                    return 1
-                if kernel.WaitForSingleObject(handle, 5000) != 0:
-                    print("error: hub process did not exit", file=sys.stderr)
-                    return 1
-            elif read_instance(config) == instance:
-                os.kill(pid, signal.SIGTERM)
-            else:
-                print("error: cannot safely verify hub process", file=sys.stderr)
-                return 1
-            file.unlink(missing_ok=True)
-        print("stopped")
+        print("stopping" if file.exists() else "stopped")
         return 0
     finally:
         if kernel is not None and handle:

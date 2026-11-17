@@ -112,7 +112,7 @@ def sync(root: Path, work: Path, state: Path, secrets: tuple[str, ...]) -> list[
             "CREATE TABLE IF NOT EXISTS scans "
             "(path TEXT PRIMARY KEY, size INTEGER, mtime INTEGER, token TEXT)"
         )
-        for name in _discover(root):
+        for name in _discover(root, state):
             relative = PurePosixPath(name)
             if relative.is_absolute() or ".." in relative.parts or set(relative.parts) & SKIP_DIRS:
                 continue

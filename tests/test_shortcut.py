@@ -24,8 +24,11 @@ def test_install_and_remove(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(sys, "argv", [str(executable)])
     calls: list[list[str]] = []
 
-    def run(argv: list[str], *, check: bool) -> Any:
+    def run(argv: list[str], *, check: bool, **options: Any) -> Any:
         assert check
+        assert options["stdin"] == subprocess.DEVNULL
+        if sys.platform == "win32" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+            assert options["creationflags"] & subprocess.CREATE_NO_WINDOW
         calls.append(argv)
         return subprocess.CompletedProcess(argv, 0)
 

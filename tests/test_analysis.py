@@ -258,7 +258,9 @@ def test_python_below_3_12_runs_untraced(tmp_path: Path, monkeypatch: pytest.Mon
     shutil.copytree(FIXTURES / "py_failing", root)
     state = tmp_path / "state"
     Indexer(root, state).index()
-    monkeypatch.setattr("encomm_synapse.runner.run._supports_tracing", lambda _python: False)
+    monkeypatch.setattr(
+        "encomm_synapse.runner.run._supports_tracing", lambda _python, _state: False
+    )
 
     summary = TestRunner(root, state).run()
 

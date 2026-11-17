@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import difflib
+import os
 import re
-import subprocess
+import tempfile
 import time
 from pathlib import Path
+
+from encomm_synapse import jobs
 
 
 def normalize_patch(patch: str) -> str:
@@ -227,24 +230,28 @@ def apply_diff(work: Path, git: list[str], patch: str, deadline: float) -> str:
     ]
     output = "patch did not apply"
     for prefix, variant in variants:
-        for label, flags in strategies:
-            base = [*git, "apply", *flags]
-            for check in (True, False):
-                command = [*base, *(["--check"] if check else []), "-"]
-                result = subprocess.run(
-                    command,
-                    cwd=work,
-                    input=variant.encode("utf-8"),
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    timeout=max(0.1, deadline - time.monotonic()),
-                    check=False,
-                )
-                if result.returncode:
-                    output = result.stdout.decode("utf-8", "replace")[-4000:]
-                    break
-            else:
-                return prefix + label
+        descriptor, filename = tempfile.mkstemp(prefix="synapse-patch-", dir=work.parent)
+        try:
+            with os.fdopen(descriptor, "wb") as handle:
+                handle.write(variant.encode("utf-8"))
+            for label, flags in strategies:
+                base = [*git, "apply", *flags]
+                for check in (True, False):
+                    command = [*base, *(["--check"] if check else []), "--", filename]
+                    result = jobs.run(
+                        command,
+                        work,
+                        cwd=work,
+                        timeout=max(0.1, deadline - time.monotonic()),
+                        merge_output=True,
+                    )
+                    if result.returncode:
+                        output = result.stdout.decode("utf-8", "replace")[-4000:]
+                        break
+                else:
+                    return prefix + label
+        finally:
+            Path(filename).unlink(missing_ok=True)
     try:
         _search_hunks(work, patch)
     except (OSError, UnicodeError, ValueError) as exc:

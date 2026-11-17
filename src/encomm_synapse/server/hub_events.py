@@ -17,7 +17,7 @@ from encomm_synapse.paths import db_path
 from encomm_synapse.problems import problems
 from encomm_synapse.projects import ProjectRegistry
 from encomm_synapse.server.security import guard_websocket
-from encomm_synapse.store import Store
+from encomm_synapse.store import STORE_TIMEOUT, Store
 
 
 class NotificationSettings(BaseModel):
@@ -142,62 +142,72 @@ def install_hub_events(
         known: dict[str, set[str]] = {}
         counts: dict[str, int] = {}
         last_count = -1
+
+        def poll() -> tuple[int, list[dict[str, Any]]]:
+            nonlocal counts, cursors, known
+            current_projects = registry.list()
+            active_ids = {project.id for project in current_projects}
+            counts = {key: value for key, value in counts.items() if key in active_ids}
+            cursors = {key: value for key, value in cursors.items() if key in active_ids}
+            known = {key: value for key, value in known.items() if key in active_ids}
+            outgoing: list[dict[str, Any]] = []
+            settings = _settings(config).model_dump()
+            for project in current_projects:
+                state = config / project.id
+                if not db_path(state).is_file():
+                    continue
+                try:
+                    with Store(db_path(state), timeout=1.0) as store:
+                        if project.id not in cursors:
+                            cursors[project.id] = store.latest_seq()
+                            prior = store.latest_event("problems.updated")
+                            known[project.id] = (
+                                {str(item["id"]) for item in prior.payload.get("problems", [])}
+                                if prior
+                                else set()
+                            )
+                        pending = store.events_since(cursors[project.id])
+                    update_count = project.id not in counts
+                    for event in pending:
+                        cursors[project.id] = event.seq
+                        update_count |= event.type in {
+                            "problems.updated",
+                            "checks.finished",
+                            "runtime.error",
+                        }
+                        payload = dict(event.payload)
+                        if event.type == "diagnosis.finished":
+                            diagnosis_id = str(payload.get("id", ""))
+                            if len(diagnosis_id) == 16 and diagnosis_id.isalnum():
+                                result_file = state / "diagnosis" / diagnosis_id / "result.json"
+                                with contextlib.suppress(OSError, ValueError):
+                                    result = json.loads(result_file.read_text("utf-8"))
+                                    payload["problem_id"] = result.get("problem_id")
+                        for message in _messages(event.type, payload, known[project.id]):
+                            if settings[message["kind"]]:
+                                outgoing.append(
+                                    {
+                                        **message,
+                                        "type": event.type,
+                                        "project_id": project.id,
+                                        "project_name": project.name,
+                                        "seq": event.seq,
+                                    }
+                                )
+                    if update_count:
+                        counts[project.id] = len(problems(state, Path(project.path)))
+                except (OSError, ValueError, sqlite3.Error):
+                    continue
+            total = sum(counts.values())
+            return total, outgoing
+
         try:
             while True:
-                current_projects = registry.list()
-                active_ids = {project.id for project in current_projects}
-                counts = {key: value for key, value in counts.items() if key in active_ids}
-                cursors = {key: value for key, value in cursors.items() if key in active_ids}
-                known = {key: value for key, value in known.items() if key in active_ids}
-                outgoing: list[dict[str, Any]] = []
-                settings = _settings(config).model_dump()
-                for project in current_projects:
-                    state = config / project.id
-                    if not db_path(state).is_file():
-                        continue
-                    try:
-                        with Store(db_path(state)) as store:
-                            if project.id not in cursors:
-                                cursors[project.id] = store.latest_seq()
-                                prior = store.latest_event("problems.updated")
-                                known[project.id] = (
-                                    {str(item["id"]) for item in prior.payload.get("problems", [])}
-                                    if prior
-                                    else set()
-                                )
-                            pending = store.events_since(cursors[project.id])
-                        update_count = project.id not in counts
-                        for event in pending:
-                            cursors[project.id] = event.seq
-                            update_count |= event.type in {
-                                "problems.updated",
-                                "checks.finished",
-                                "runtime.error",
-                            }
-                            payload = dict(event.payload)
-                            if event.type == "diagnosis.finished":
-                                diagnosis_id = str(payload.get("id", ""))
-                                if len(diagnosis_id) == 16 and diagnosis_id.isalnum():
-                                    result_file = state / "diagnosis" / diagnosis_id / "result.json"
-                                    with contextlib.suppress(OSError, ValueError):
-                                        result = json.loads(result_file.read_text("utf-8"))
-                                        payload["problem_id"] = result.get("problem_id")
-                            for message in _messages(event.type, payload, known[project.id]):
-                                if settings[message["kind"]]:
-                                    outgoing.append(
-                                        {
-                                            **message,
-                                            "type": event.type,
-                                            "project_id": project.id,
-                                            "project_name": project.name,
-                                            "seq": event.seq,
-                                        }
-                                    )
-                        if update_count:
-                            counts[project.id] = len(problems(state, Path(project.path)))
-                    except (OSError, ValueError, sqlite3.Error):
-                        continue
-                total = sum(counts.values())
+                token = STORE_TIMEOUT.set(1.0)
+                try:
+                    total, outgoing = await asyncio.to_thread(poll)
+                finally:
+                    STORE_TIMEOUT.reset(token)
                 if total != last_count:
                     await websocket.send_json({"type": "count", "count": total})
                     last_count = total

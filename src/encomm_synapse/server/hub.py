@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import stat
 import sys
@@ -22,6 +23,7 @@ from pydantic import BaseModel, ValidationError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 import encomm_synapse
+from encomm_synapse import jobs
 from encomm_synapse.checks.service import CheckService
 from encomm_synapse.graph.indexer import Indexer
 from encomm_synapse.live import LiveIndexer
@@ -35,6 +37,7 @@ from encomm_synapse.paths import db_path
 from encomm_synapse.projects import Project, ProjectRegistry
 from encomm_synapse.server.app import WEB_DIR, create_app
 from encomm_synapse.server.hub_events import install_hub_events
+from encomm_synapse.server.responsiveness import LoopWatchdog, install_busy_handling
 from encomm_synapse.server.security import UNSAFE_METHODS, origin_refused
 from encomm_synapse.server.tests import TestService
 from encomm_synapse.store import Store
@@ -101,6 +104,7 @@ def create_hub_app(
 ) -> FastAPI:
     """Build the projects hub; ``config_dir`` holds ``projects.json`` and the states."""
     hosts = list(allowed_hosts) if allowed_hosts is not None else list(DEFAULT_HOSTS)
+    jobs.reopen(config_dir)
     registry = ProjectRegistry(config_dir)
     runtimes: dict[str, _Runtime] = {}
     services: dict[str, TestService] = {}
@@ -109,6 +113,7 @@ def create_hub_app(
     mounted: set[str] = set()
     threads: list[threading.Thread] = []
     lock = threading.Lock()
+    watchdog = LoopWatchdog(config_dir)
 
     def _mount(project: Project) -> None:
         if project.id in mounted:
@@ -196,10 +201,13 @@ def create_hub_app(
             _launch(project)
 
     def _shutdown() -> None:
+        jobs.cancel(config_dir)
         with lock:
             pending = list(runtimes.values())
             running = list(threads)
             threads.clear()
+        for service in services.values():
+            service.stop()
         for runtime in pending:
             runtime.stopped = True
             live, runtime.live = runtime.live, None
@@ -214,17 +222,20 @@ def create_hub_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        _startup()
+        await watchdog.start()
+        await asyncio.to_thread(_startup)
         try:
             yield
         finally:
-            _shutdown()
+            await asyncio.to_thread(_shutdown)
+            await watchdog.stop()
 
     app = FastAPI(
         title="SYNAPSE projects",
         version=encomm_synapse.__version__,
         lifespan=lifespan,
     )
+    install_busy_handling(app)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=hosts)
     app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
 
@@ -267,7 +278,7 @@ def create_hub_app(
         return {"app": "synapse", "version": encomm_synapse.__version__, "pid": os.getpid()}
 
     @app.post("/api/shutdown")
-    def shutdown(request: Request) -> dict[str, bool]:
+    async def shutdown(request: Request) -> dict[str, bool]:
         import secrets
 
         token_ok = instance_token is not None and secrets.compare_digest(
@@ -278,6 +289,7 @@ def create_hub_app(
             token_ok or (origin and not origin_refused(origin, request.headers.get("host"), hosts))
         ):
             raise HTTPException(status_code=403, detail="forbidden")
+        await asyncio.to_thread(jobs.cancel, config_dir)
         request_shutdown()
         return {"stopping": True}
 
@@ -350,6 +362,39 @@ def create_hub_app(
             return {"models": models(provider)}
         except (OSError, ValueError, TypeError) as exc:
             raise HTTPException(status_code=502, detail="model discovery failed") from exc
+
+    def draft_provider(body: dict[str, Any]) -> Any:
+        """Validate a user-entered endpoint, preserving saved masked credentials."""
+        name = body.get("saved_name")
+        name = name if isinstance(name, str) and name else "draft"
+        raw = body.get("provider")
+        if not isinstance(raw, dict):
+            raise HTTPException(status_code=400, detail="invalid provider")
+        try:
+            candidate = merge_masks({"providers": {name: raw}}, load_llm_config(config_dir))
+            return candidate.providers[name]
+        except (ValidationError, ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail="invalid provider") from exc
+
+    @app.post("/api/llm/models")
+    def draft_models(body: dict[str, Any]) -> dict[str, object]:
+        provider = draft_provider(body)
+        try:
+            return {"models": models(provider, timeout=10)}
+        except (OSError, ValueError, TypeError) as exc:
+            raise HTTPException(
+                status_code=502, detail="Could not list models; enter a model name."
+            ) from exc
+
+    @app.post("/api/llm/test")
+    def test_draft(body: dict[str, Any]) -> dict[str, Any]:
+        provider = draft_provider(body)
+        try:
+            started = time.monotonic()
+            complete(provider, "Reply briefly.", "Say OK.", 20)
+            return {"ok": True, "latency_ms": int((time.monotonic() - started) * 1000)}
+        except LlmError as exc:
+            return {"ok": False, "error": str(exc)}
 
     @app.post("/api/llm/test/{provider_name}")
     def test_llm(provider_name: str) -> dict[str, Any]:

@@ -163,6 +163,8 @@ def _current_history(rows: list[dict[str, Any]], active_run: str | None) -> list
 def triage_failures(state: Path, root: Path | None = None) -> list[dict[str, Any]]:
     """Classify current failures and attach ranked, bounded culprit changes."""
     failures = current_test_state(state).failures
+    if not failures:
+        return []
     with Store(db_path(state)) as store:
         events = store.events_since(0)
         history = store.test_history()

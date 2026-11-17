@@ -13,14 +13,17 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
+import xml.etree.ElementTree as ET
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from encomm_synapse import jobs, proc
 from encomm_synapse.analysis import suspects, to_graph_test_id, to_pytest_node_id
 from encomm_synapse.model import Node
 from encomm_synapse.paths import db_path
@@ -33,6 +36,7 @@ from encomm_synapse.runner.adapters import (
 )
 from encomm_synapse.runner.frames import Frame, extract_frames
 from encomm_synapse.runner.junit import CaseResult, parse_junit
+from encomm_synapse.runner.progress import RunProgress
 from encomm_synapse.store import Store
 
 KEEP_RUNS = 5
@@ -328,19 +332,17 @@ def failure_path(
     return out_frames, path
 
 
-def _supports_tracing(python: str) -> bool:
+def _supports_tracing(python: str, state: Path) -> bool:
     """Return True when ``python`` is 3.12 or newer; the answer is cached per interpreter."""
     cached = _TRACING_SUPPORT.get(python)
     if cached is not None:
         return cached
     supported = False
     try:
-        probe = subprocess.run(
+        probe = jobs.run(
             [python, "-c", "import sys; print(sys.version_info[0], sys.version_info[1])"],
-            capture_output=True,
-            text=True,
+            state,
             timeout=60,
-            check=False,
         )
         major, minor = (int(part) for part in probe.stdout.split()[:2])
         supported = (major, minor) >= TRACING_VERSION
@@ -359,6 +361,17 @@ def _install_plugin(state_dir: Path) -> Path:
     data = source.read_bytes()
     if not installed.is_file() or installed.read_bytes() != data:
         installed.write_bytes(data)
+    return plugin_dir
+
+
+def _install_progress_plugin(state_dir: Path) -> Path:
+    plugin_dir = state_dir / "plugin"
+    plugin_dir.mkdir(parents=True, exist_ok=True)
+    source = Path(__file__).parent / "progress_plugin.py"
+    destination = plugin_dir / "synapse_progress.py"
+    data = source.read_bytes()
+    if not destination.is_file() or destination.read_bytes() != data:
+        destination.write_bytes(data)
     return plugin_dir
 
 
@@ -476,14 +489,16 @@ def _prune(state_dir: Path) -> None:
                 continue
 
 
-def _kill_tree(process: subprocess.Popen[bytes]) -> None:
+def _kill_tree(process: subprocess.Popen[Any]) -> None:
     """Stop the runner and everything it started; test suites spawn helper processes."""
     if sys.platform == "win32":
-        subprocess.run(
-            ["taskkill", "/F", "/T", "/PID", str(process.pid)],
-            capture_output=True,
-            check=False,
-        )
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            proc.run(
+                ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                capture_output=True,
+                check=False,
+                timeout=3,
+            )
     else:
         killpg = getattr(os, "killpg", None)
         if killpg is not None:
@@ -511,6 +526,37 @@ class TestRunner:
         self.extra_pythonpath = tuple(extra_pythonpath)
         self.adapter_names = frozenset(adapter_names) if adapter_names is not None else None
         self.excluded_env_values = tuple(value for value in excluded_env_values if value)
+        self._cancelled = threading.Event()
+        self._process_lock = threading.Lock()
+        self._process: subprocess.Popen[bytes] | None = None
+        self._progress: RunProgress | None = None
+
+    def progress(self) -> dict[str, Any] | None:
+        if self._progress is None:
+            return None
+        return {**self._progress.snapshot(), "cancelling": self._cancelled.is_set()}
+
+    def cancel(self) -> None:
+        """Request cancellation and terminate the current test process tree."""
+        self._cancelled.set()
+        with self._process_lock:
+            process = self._process
+        if process is not None and process.poll() is None:
+            _kill_tree(process)
+
+    def track_process(self, process: subprocess.Popen[bytes]) -> None:
+        jobs.register(process, self.state_dir)
+        with self._process_lock:
+            self._process = process
+            cancelled = self._cancelled.is_set()
+        if cancelled and process.poll() is None:
+            _kill_tree(process)
+
+    def clear_process(self, process: subprocess.Popen[bytes]) -> None:
+        jobs.unregister(process)
+        with self._process_lock:
+            if self._process is process:
+                self._process = None
 
     def process_environment(self) -> dict[str, str]:
         """Copy the environment without configured secrets for isolated verification."""
@@ -598,7 +644,7 @@ class TestRunner:
                 from encomm_synapse.runner.multirun import run_adapters
 
                 summary = run_adapters(self, identifier, trigger, selection, config, adapters)
-            if config.rerun_failed and trigger != "flaky-rerun":
+            if config.rerun_failed and trigger != "flaky-rerun" and not self._cancelled.is_set():
                 new_failures = [
                     str(failure["test_id"])
                     for failure in summary.failures
@@ -704,23 +750,42 @@ class TestRunner:
             except OSError:
                 continue
 
-        traced = adapter.name == "pytest" and _supports_tracing(adapter.python)
+        traced = adapter.name == "pytest" and _supports_tracing(adapter.python, self.state_dir)
         plugin_dir: Path | None = None
-        if traced:
-            plugin_dir = _install_plugin(self.state_dir)
+        progress: RunProgress | None = None
+        if adapter.name == "pytest":
+            plugin_dir = _install_progress_plugin(self.state_dir)
+            progress_path = self.state_dir / f"progress-{identifier}.jsonl"
+            progress_path.unlink(missing_ok=True)
+            progress = RunProgress(
+                progress_path, identifier, lambda payload: self._append("test.progress", payload)
+            )
+            self._progress = progress
+            if traced:
+                _install_plugin(self.state_dir)
 
         command, extra_env = adapter.resolve(junit, self.root)
         env = self.process_environment()
         env.update(extra_env)
         env["PYTHONDONTWRITEBYTECODE"] = "1"
-        if traced and plugin_dir is not None:
+        temporary = self.state_dir / f"t-{identifier}"
+        temporary.mkdir(parents=True, exist_ok=True)
+        env.update({"TEMP": str(temporary), "TMP": str(temporary), "TMPDIR": str(temporary)})
+        if plugin_dir is not None:
             command.insert(command.index("pytest") + 1, "-p")
-            command.insert(command.index("pytest") + 2, "synapse_trace")
+            command.insert(command.index("pytest") + 2, "synapse_progress")
+            if traced:
+                command.insert(command.index("pytest") + 1, "-p")
+                command.insert(command.index("pytest") + 2, "synapse_trace")
             previous_path = env.get("PYTHONPATH")
             env["PYTHONPATH"] = (
                 str(plugin_dir) + os.pathsep + previous_path if previous_path else str(plugin_dir)
             )
-            env["SYNAPSE_TRACE_OUT"] = str(trace)
+            if traced:
+                env["SYNAPSE_TRACE_OUT"] = str(trace)
+            assert progress is not None
+            env["SYNAPSE_PROGRESS_OUT"] = str(progress.path)
+            command.append(f"--basetemp={temporary / 'p'}")
 
         if self.extra_pythonpath:
             entries = [str(path) for path in self.extra_pythonpath]
@@ -751,15 +816,20 @@ class TestRunner:
         error: str | None = None
         exit_code: int | None = None
         timed_out = False
+        if progress is not None:
+            progress.start()
         try:
             with log.open("wb") as handle:
-                process = subprocess.Popen(
+                process = proc.popen(
                     command,
+                    long_job=True,
                     cwd=self.root,
                     env=env,
                     stdout=handle,
                     stderr=subprocess.STDOUT,
+                    start_new_session=os.name != "nt",
                 )
+                self.track_process(process)
                 try:
                     exit_code = process.wait(timeout=config.timeout_s)
                 except subprocess.TimeoutExpired:
@@ -769,11 +839,25 @@ class TestRunner:
                     error = f"test run timed out after {config.timeout_s:g}s"
                     with log.open("ab") as tail:
                         tail.write(b"\n[timeout]\n")
+                finally:
+                    self.clear_process(process)
         except OSError as exc:
             error = f"could not start the test command: {exc}"
 
+        completed = progress.finish() if progress is not None else []
+
+        if self._cancelled.is_set():
+            error = "cancelled"
+
         duration_ms = int((time.perf_counter() - started) * 1000)
-        cases = parse_junit(junit) if junit.is_file() and not timed_out else []
+        try:
+            cases = parse_junit(junit) if junit.is_file() and not timed_out else []
+        except (OSError, ET.ParseError):
+            if not self._cancelled.is_set():
+                raise
+            cases = []
+        if self._cancelled.is_set() and not cases:
+            cases = completed
         totals = _totals(cases)
         if error is None and not junit.is_file():
             error = "the test run produced no JUnit report"
@@ -832,6 +916,8 @@ class TestRunner:
                 "duration_ms": duration_ms,
                 "totals": totals,
                 "error": error,
+                "cancelled": self._cancelled.is_set(),
+                "selection": selected,
             },
         )
         self._append(

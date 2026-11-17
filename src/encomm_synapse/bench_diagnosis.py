@@ -6,7 +6,7 @@ import ast
 import io
 import re
 import shutil
-import subprocess
+import tempfile
 import time
 import tokenize
 from collections import Counter
@@ -14,6 +14,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from encomm_synapse import proc
 from encomm_synapse.diagnosis.consensus import diagnose
 from encomm_synapse.diagnosis.verify import patch_paths
 from encomm_synapse.llm.config import LlmConfig, mode_options, select_mode
@@ -89,11 +90,15 @@ def _restores_original(
             if source.is_file():
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(source, target)
+        with tempfile.NamedTemporaryFile(
+            prefix="synapse-patch-", dir=scratch, delete=False
+        ) as file:
+            file.write(patch.encode("utf-8"))
+            patch_file = file.name
         for flags in (["--check"], []):
-            outcome = subprocess.run(
-                ["git", "apply", *flags, "-"],
+            outcome = proc.run(
+                ["git", "apply", *flags, "--", patch_file],
                 cwd=scratch,
-                input=patch.encode("utf-8"),
                 capture_output=True,
                 check=False,
             )

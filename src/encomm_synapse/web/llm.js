@@ -1,148 +1,193 @@
 "use strict";
 
-const llmDialog = document.getElementById("llm-dialog");
 const llmStatus = document.getElementById("llm-status");
-let llmConfig = null;
 const llmField = (name) => document.getElementById(`llm-${name}`);
-
 const presets = {
-  "OpenAI": ["openai", "https://api.openai.com/v1"],
-  "Anthropic": ["anthropic", "https://api.anthropic.com"],
-  "Google Gemini": ["openai", "https://generativelanguage.googleapis.com/v1beta/openai"],
-  "DeepSeek": ["openai", "https://api.deepseek.com/v1"],
-  "OpenRouter": ["openai", "https://openrouter.ai/api/v1"],
-  "Groq": ["openai", "https://api.groq.com/openai/v1"],
-  "Mistral": ["openai", "https://api.mistral.ai/v1"],
-  "xAI": ["openai", "https://api.x.ai/v1"],
-  "Ollama": ["openai", "http://127.0.0.1:11434/v1"],
-  "LM Studio": ["openai", "http://127.0.0.1:1234/v1"],
-  "llama.cpp": ["openai", "http://127.0.0.1:8080/v1"],
-  "vLLM": ["openai", "http://127.0.0.1:8000/v1"],
+  "OpenAI": ["openai", "https://api.openai.com/v1", "gpt-4o-mini"],
+  "Anthropic": ["anthropic", "https://api.anthropic.com", "claude-sonnet-4-5"],
+  "Google Gemini": ["openai", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-flash"],
+  "DeepSeek": ["openai", "https://api.deepseek.com/v1", "deepseek-chat"],
+  "OpenRouter": ["openai", "https://openrouter.ai/api/v1", "openai/gpt-4o-mini"],
+  "Groq": ["openai", "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile"],
+  "Mistral": ["openai", "https://api.mistral.ai/v1", "mistral-small-latest"],
+  "xAI": ["openai", "https://api.x.ai/v1", "grok-3-mini"],
+  "Local (Ollama / LM Studio)": ["openai", "http://127.0.0.1:11434/v1", ""],
 };
-llmField("preset").add(new Option("Custom", ""));
-for (const name of Object.keys(presets)) llmField("preset").add(new Option(name, name));
-llmField("preset").addEventListener("change", () => {
-  const preset = presets[llmField("preset").value];
-  if (preset) [llmField("kind").value, llmField("url").value] = preset;
-});
-llmField("local").addEventListener("click", async () => {
-  llmStatus.textContent = "Finding local models…";
-  try {
-    const response = await fetch("api/llm/local");
-    if (!response.ok) throw new Error("Local discovery failed");
-    const servers = await response.json();
-    const list = llmField("local-results"); list.replaceChildren();
-    for (const server of servers) for (const model of server.models) {
-      const button = document.createElement("button"); button.type = "button"; button.className = "btn";
-      button.textContent = `Add ${model} (${server.base_url})`;
-      button.addEventListener("click", async () => {
-        const name = `${model} @ ${server.base_url}`;
-        llmConfig.providers[name] = {kind: "openai", base_url: server.base_url, model};
-        try { await llmSave(); } catch (error) { llmStatus.textContent = error.message; }
-      });
-      list.append(button);
-    }
-    llmStatus.textContent = servers.length ? "Local servers found." : "No local servers found.";
-  } catch (error) { llmStatus.textContent = error.message; }
-});
-llmField("models-load").addEventListener("click", async () => {
-  try {
-    const name = llmField("name").value;
-    const response = await fetch(`api/llm/models/${encodeURIComponent(name)}`);
-    if (!response.ok) throw new Error("Could not list models; enter a model name.");
-    const body = await response.json();
-    llmField("models").replaceChildren(...body.models.map((model) => new Option(model, model)));
-    llmStatus.textContent = "Choose a model or enter one.";
-  } catch (error) { llmStatus.textContent = error.message; }
-});
-function llmWarnSame() {
-  const a = llmConfig.providers[llmField("role-a").value];
-  const b = llmConfig.providers[llmField("role-b").value];
-  llmField("same-warning").hidden = !(a && b && a.base_url === b.base_url && a.model === b.model);
+const localName = "Local (Ollama / LM Studio)";
+let llmConfig = null;
+let selectedProvider = "";
+let editingName = "";
+let localChoices = [];
+
+async function llmRequest(url, options) {
+  const response = await fetch(url, options);
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.detail || "Request failed.");
+  return data;
 }
-for (const role of ["a", "b"]) llmField(`role-${role}`).addEventListener("change", llmWarnSame);
+
+function providerDraft() {
+  let headers;
+  try { headers = JSON.parse(llmField("headers").value || "{}"); }
+  catch (error) { throw new Error("Extra headers must be a JSON object."); }
+  if (!headers || Array.isArray(headers) || typeof headers !== "object") throw new Error("Extra headers must be a JSON object.");
+  return {
+    kind: llmField("kind").value, base_url: llmField("url").value,
+    model: llmField("model").value.trim() || "discovery",
+    api_key: llmField("key").value || null, api_key_env: llmField("key-env").value || null,
+    headers, max_tokens: llmField("max-tokens").value ? Number(llmField("max-tokens").value) : null,
+  };
+}
+
+function draftBody() { return JSON.stringify({saved_name: editingName || null, provider: providerDraft()}); }
+const postJson = (body) => ({method: "POST", headers: {"Content-Type": "application/json"}, body});
+
+function setChoices(models, preferred) {
+  const select = llmField("model-select");
+  select.replaceChildren();
+  for (const model of models) select.add(new Option(model, model));
+  if (preferred && models.includes(preferred)) select.value = preferred;
+  else if (models.length) select.selectedIndex = 0;
+  if (select.value) llmField("model").value = select.value;
+}
+llmField("model-select").addEventListener("change", () => {
+  llmField("model").value = llmField("model-select").value;
+  const choice = localChoices.find((item) => item.model === llmField("model-select").value);
+  if (choice) llmField("url").value = choice.url;
+});
+
+async function chooseProvider(name, savedName = "") {
+  selectedProvider = name;
+  editingName = savedName;
+  localChoices = [];
+  const preset = presets[name] || presets.OpenAI;
+  const saved = savedName ? llmConfig.providers[savedName] : null;
+  llmField("editor").hidden = false;
+  llmField("provider-title").textContent = savedName ? `Edit ${savedName}` : name;
+  llmField("key-label").hidden = name === localName;
+  llmField("models-load").textContent = name === localName ? "Find local models" : "List models";
+  llmField("kind").value = saved?.kind || preset[0];
+  llmField("url").value = saved?.base_url || preset[1];
+  llmField("key").value = saved?.api_key || "";
+  llmField("key-env").value = saved?.api_key_env || "";
+  llmField("headers").value = JSON.stringify(saved?.headers || {}, null, 2);
+  llmField("max-tokens").value = saved?.max_tokens || "";
+  llmField("model").value = saved?.model || preset[2];
+  setChoices(llmField("model").value ? [llmField("model").value] : [], llmField("model").value);
+  llmStatus.textContent = "";
+  // The Local card itself explicitly says Find local models; opening this page does not probe.
+  if (name === localName && !savedName) await findModels();
+}
+
+async function findModels() {
+  llmStatus.textContent = selectedProvider === localName ? "Finding local models…" : "Listing models…";
+  try {
+    if (selectedProvider === localName) {
+      const servers = await llmRequest("api/llm/local");
+      localChoices = servers.flatMap((server) => server.models.map((model) => ({model, url: server.base_url})));
+      setChoices(localChoices.map((item) => item.model), llmField("model").value);
+      if (localChoices.length) llmField("url").value = localChoices[0].url;
+      llmStatus.textContent = localChoices.length ? "Local models found." : "No local models found; enter a model name.";
+    } else {
+      const result = await llmRequest("api/llm/models", postJson(draftBody()));
+      setChoices(result.models, llmField("model").value);
+      llmStatus.textContent = result.models.length ? "Choose a model or enter a name." : "No models returned; enter a model name.";
+    }
+  } catch (error) { llmStatus.textContent = `${error.message} Enter a model name.`; }
+}
+llmField("models-load").addEventListener("click", findModels);
+llmField("test").addEventListener("click", async () => {
+  try {
+    llmStatus.textContent = "Testing…";
+    const result = await llmRequest("api/llm/test", postJson(draftBody()));
+    llmStatus.textContent = result.ok ? `Connected in ${result.latency_ms} ms.` : result.error;
+  } catch (error) { llmStatus.textContent = error.message; }
+});
+
+function assignRoles() {
+  const names = Object.keys(llmConfig.providers);
+  const roles = llmConfig.roles;
+  if (!roles.a && names.length) roles.a = names[0];
+  if (!roles.b && names.length > 1) roles.b = names.find((name) => name !== roles.a && llmConfig.providers[name].base_url !== llmConfig.providers[roles.a].base_url) || names.find((name) => name !== roles.a);
+  if (!roles.arbiter && names.length > 2) roles.arbiter = names.find((name) => name !== roles.a && name !== roles.b);
+}
 
 async function llmSave() {
-  const response = await fetch("api/llm", {
-    method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(llmConfig),
-  });
-  const data = await response.json();
-  if (!response.ok) throw new Error(data.detail || "Could not save settings");
-  llmConfig = data;
+  llmConfig = await llmRequest("api/llm", {method: "PUT", headers: {"Content-Type": "application/json"}, body: JSON.stringify(llmConfig)});
   llmRender();
   llmStatus.textContent = "Settings saved.";
 }
+
+const modeText = {
+  single: "One model investigates the failure.",
+  pair: "Two models check each other.",
+  pair_arbiter: "Two models check each other; a third decides if they disagree.",
+  panel: "Three models investigate and review the failure.",
+};
+function explainMode() { llmField("mode-explanation").textContent = modeText[llmField("mode").value]; }
+llmField("mode").addEventListener("change", explainMode);
 
 function llmRender() {
   const list = llmField("providers");
   list.replaceChildren();
   for (const [name, provider] of Object.entries(llmConfig.providers)) {
     const row = document.createElement("p");
-    row.append(document.createTextNode(`${name}: ${provider.kind} · ${provider.model} `));
+    row.append(document.createTextNode(`${name} `));
     for (const [label, action] of [
-      ["Edit", () => {
-        llmField("name").value = name;
-        llmField("kind").value = provider.kind;
-        llmField("url").value = provider.base_url;
-        llmField("model").value = provider.model;
-        llmField("key").value = provider.api_key || "";
-        llmField("key-env").value = provider.api_key_env || "";
-      }],
-      ["Delete", async () => {
-        delete llmConfig.providers[name];
-        for (const role of ["a", "b", "arbiter"]) if (llmConfig.roles[role] === name) llmConfig.roles[role] = null;
-        if (!llmConfig.roles.a) llmConfig.roles.b = null;
-        if (!llmConfig.roles.b) llmConfig.roles.arbiter = null;
-        await llmSave();
-      }],
       ["Test", async () => {
         llmStatus.textContent = `Testing ${name}…`;
-        const response = await fetch(`api/llm/test/${encodeURIComponent(name)}`, { method: "POST" });
-        const result = await response.json();
-        llmStatus.textContent = result.ok ? `Connected in ${result.latency_ms} ms.` : (result.error || result.detail);
+        const result = await llmRequest(`api/llm/test/${encodeURIComponent(name)}`, {method: "POST"});
+        llmStatus.textContent = result.ok ? `Connected in ${result.latency_ms} ms.` : result.error;
+      }],
+      ["Edit", () => chooseProvider(Object.keys(presets).find((key) => presets[key][1] === provider.base_url) || (provider.base_url.startsWith("http://127.0.0.1:") ? localName : "OpenAI"), name)],
+      ["Remove", async () => {
+        delete llmConfig.providers[name];
+        for (const role of ["a", "b", "arbiter"]) if (llmConfig.roles[role] === name) llmConfig.roles[role] = null;
+        if (!llmConfig.roles.a) { llmConfig.roles.b = null; llmConfig.roles.arbiter = null; }
+        if (!llmConfig.roles.b) llmConfig.roles.arbiter = null;
+        assignRoles(); await llmSave();
       }],
     ]) {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = "btn";
-      button.textContent = label;
+      const button = document.createElement("button"); button.type = "button"; button.className = "btn"; button.textContent = label;
       button.addEventListener("click", () => Promise.resolve(action()).catch((error) => { llmStatus.textContent = error.message; }));
       row.append(button);
     }
     list.append(row);
   }
   for (const role of ["a", "b", "arbiter"]) {
-    const select = llmField(`role-${role}`);
-    select.replaceChildren(new Option("None", ""));
+    const select = llmField(`role-${role}`); select.replaceChildren(new Option("None", ""));
     for (const name of Object.keys(llmConfig.providers)) select.add(new Option(name, name));
     select.value = llmConfig.roles[role] || "";
   }
-  llmWarnSame();
+  llmField("mode").value = llmConfig.default_mode || (llmConfig.roles.arbiter ? "pair_arbiter" : llmConfig.roles.b ? "pair" : "single");
+  explainMode();
   llmField("rules").value = llmConfig.rules;
   llmField("rounds").value = llmConfig.max_rounds;
   llmField("auto").checked = llmConfig.auto_diagnose;
 }
 
-llmField("open").addEventListener("click", async () => {
-  llmDialog.showModal();
-  const response = await fetch("api/llm");
-  if (!response.ok) { llmStatus.textContent = "Could not load settings."; return; }
-  llmConfig = await response.json();
-  llmRender();
-});
-llmField("close").addEventListener("click", () => llmDialog.close());
+for (const name of Object.keys(presets)) {
+  const button = document.createElement("button"); button.type = "button"; button.className = "model-card";
+  button.textContent = name === localName ? `${name} · Find local models` : name;
+  button.addEventListener("click", () => chooseProvider(name));
+  llmField("cards").append(button);
+}
+window.openModels = async () => {
+  try { llmConfig = await llmRequest("api/llm"); llmRender(); }
+  catch (error) { llmStatus.textContent = "Could not load settings."; }
+};
+llmField("close").addEventListener("click", () => { location.hash = "#/"; });
 llmField("provider-save").addEventListener("click", async () => {
-  const name = llmField("name").value.trim();
-  if (!name) { llmStatus.textContent = "Enter a provider name."; return; }
-  llmConfig.providers[name] = {
-    ...(llmConfig.providers[name] || {}), kind: llmField("kind").value,
-    base_url: llmField("url").value, model: llmField("model").value,
-    api_key: llmField("key").value || null, api_key_env: llmField("key-env").value || null,
-  };
-  try { await llmSave(); } catch (error) { llmStatus.textContent = error.message; }
+  try {
+    const provider = providerDraft();
+    if (provider.model === "discovery") throw new Error("Enter a model name.");
+    const name = editingName || `${selectedProvider} · ${provider.model}`;
+    llmConfig.providers[name] = provider; assignRoles(); await llmSave();
+  } catch (error) { llmStatus.textContent = error.message; }
 });
 llmField("options-save").addEventListener("click", async () => {
   for (const role of ["a", "b", "arbiter"]) llmConfig.roles[role] = llmField(`role-${role}`).value || null;
+  llmConfig.default_mode = llmField("mode").value;
   llmConfig.rules = llmField("rules").value;
   llmConfig.max_rounds = Number(llmField("rounds").value);
   llmConfig.auto_diagnose = llmField("auto").checked;

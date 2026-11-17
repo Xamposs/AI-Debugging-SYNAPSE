@@ -10,15 +10,16 @@
   <body class="hub-page">
     <header class="topbar">
       <span class="brand">// SYNAPSE</span>
-      <h1><span class="accent">projects</span></h1>
-      <button class="btn" id="quit-synapse" type="button">Quit SYNAPSE</button>
-      <button class="btn" id="setup-open" type="button">Setup</button>
+      <a class="btn" id="projects-home" href="#/">Projects</a>
+      <strong id="current-project" hidden></strong>
+      <a class="btn" id="setup-open" href="#/setup">Setup</a>
+      <a class="btn" id="llm-open" href="#/models">Models</a>
       <button class="btn" id="notifications-open" type="button">Notifications</button>
-      <button class="btn" id="llm-open" type="button">LLM settings</button>
       <div class="live" aria-live="polite">
         <span class="dot" id="hub-dot" aria-hidden="true"></span>
         <span id="hub-count">0 projects</span>
       </div>
+      <button class="btn danger quit" id="quit-synapse" type="button">Quit SYNAPSE</button>
     </header>
 
     <main class="hub-main">
@@ -36,11 +37,16 @@
         <p>Copy the configuration for your agent. SYNAPSE does not write it into your project or agent configuration.</p>
         <div id="setup-agent"></div>
         <h3>3. Add a model (optional)</h3>
-        <button type="button" class="btn" id="setup-model">LLM settings · Find local models</button>
+        <button type="button" class="btn" id="setup-model">Models</button>
       </section>
-      <div class="hub-grid" id="projects"></div>
+      <div class="hub-grid" id="projects"><p>Loading projects…</p></div>
       <p class="hub-error" id="hub-error" hidden></p>
+      <button type="button" class="btn" id="projects-retry" hidden>Retry</button>
     </main>
+
+    <section id="project-frame-container" hidden>
+      <iframe id="project-frame" title="Project map"></iframe>
+    </section>
 
     <dialog id="notifications-dialog">
       <div class="dialog-head"><span>NOTIFICATIONS</span><button type="button" id="notifications-close">×</button></div>
@@ -84,41 +90,47 @@
       </div>
     </dialog>
 
-    <dialog id="llm-dialog" class="diagnosis-dialog">
-      <div class="dialog-head"><span>LLM SETTINGS</span><button id="llm-close" type="button">×</button></div>
+    <section id="llm-dialog" class="models-page" hidden>
+      <div class="dialog-head"><span>MODELS</span><button id="llm-close" type="button" aria-label="Close Models">×</button></div>
       <div class="dialog-body">
         <p id="llm-status" aria-live="polite"></p>
-        <div id="llm-providers"></div>
-        <h3>Add or edit provider</h3>
-        <div class="llm-fields">
-          <label>Preset <select id="llm-preset"></select></label>
-          <button class="btn" id="llm-local" type="button">Find local models</button>
-          <div id="llm-local-results"></div>
-          <label>Name <input id="llm-name" /></label>
-          <label>Kind <select id="llm-kind"><option value="openai">OpenAI compatible</option><option value="anthropic">Anthropic</option></select></label>
-          <label>Base URL <input id="llm-url" /></label>
-          <label>Model <input id="llm-model" list="llm-models" /><datalist id="llm-models"></datalist></label>
-          <button class="btn" id="llm-models-load" type="button">List models for saved provider</button>
-          <label>API key <input id="llm-key" type="password" autocomplete="off" /></label>
-          <label>Key environment variable <input id="llm-key-env" /></label>
-          <button class="btn" id="llm-provider-save" type="button">Save provider</button>
+        <h3>Saved models</h3><div id="llm-providers"></div>
+        <h3>Add a model</h3><div id="llm-cards" class="model-cards"></div>
+        <div id="llm-editor" class="llm-fields" hidden>
+          <h4 id="llm-provider-title"></h4>
+          <label id="llm-key-label">API key <input id="llm-key" type="password" autocomplete="off" /></label>
+          <button class="btn" id="llm-models-load" type="button">List models</button>
+          <label>Model <select id="llm-model-select"></select></label>
+          <label>Or enter a model name <input id="llm-model" /></label>
+          <details><summary>Advanced</summary>
+            <label>Kind <select id="llm-kind"><option value="openai">OpenAI compatible</option><option value="anthropic">Anthropic</option></select></label>
+            <label>Base URL <input id="llm-url" /></label>
+            <label>Key environment variable <input id="llm-key-env" /></label>
+            <label>Extra headers (JSON object) <textarea id="llm-headers">{}</textarea></label>
+            <label>Max tokens <input id="llm-max-tokens" type="number" min="1" /></label>
+          </details>
+          <div><button class="btn" id="llm-test" type="button">Test</button> <button class="btn primary" id="llm-provider-save" type="button">Save</button></div>
         </div>
-        <h3>Roles and options</h3>
-        <p id="llm-same-warning" hidden>Two copies of the same model agree with each other; use two different model families.</p>
+        <h3>How diagnosis uses them</h3>
         <div class="llm-fields">
+          <label>Models per diagnosis <select id="llm-mode"><option value="single">1</option><option value="pair">2</option><option value="pair_arbiter">2 + referee</option><option value="panel">3</option></select></label>
+          <p id="llm-mode-explanation"></p>
           <label>Model A <select id="llm-role-a"></select></label>
           <label>Model B <select id="llm-role-b"></select></label>
-          <label>Arbiter <select id="llm-role-arbiter"></select></label>
-          <label>User rules <textarea id="llm-rules"></textarea></label>
-          <label>Review rounds <input id="llm-rounds" type="number" min="0" max="10" /></label>
-          <label><input id="llm-auto" type="checkbox" /> Auto diagnose new failure sets</label>
+          <label>Referee / third model <select id="llm-role-arbiter"></select></label>
+          <details><summary>More diagnosis options</summary>
+            <label>User rules <textarea id="llm-rules"></textarea></label>
+            <label>Review rounds <input id="llm-rounds" type="number" min="0" max="10" /></label>
+            <label><input id="llm-auto" type="checkbox" /> Auto diagnose new failure sets</label>
+          </details>
           <button class="btn primary" id="llm-options-save" type="button">Save options</button>
         </div>
       </div>
-    </dialog>
+    </section>
 
     <script src="static/hub.js"></script>
     <script src="static/hub-notifications.js"></script>
     <script src="static/llm.js"></script>
+    <script src="static/navigation.js"></script>
   </body>
 </html>

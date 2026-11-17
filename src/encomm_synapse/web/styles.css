@@ -43,6 +43,21 @@ body {
   border-bottom: 1px solid var(--line);
 }
 
+.global-nav {
+  flex: none;
+  min-height: 52px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 22px;
+  border-bottom: 1px solid var(--line);
+}
+.global-nav[hidden], .hub-main[hidden], #project-frame-container[hidden], .models-page[hidden] { display: none; }
+.quit { margin-left: auto; border-color: rgba(248, 113, 113, 0.45); }
+#project-frame { display: block; width: 100%; height: calc(100vh - 56px); border: 0; }
+.models-page { margin-bottom: 20px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+.models-page select { max-width: 100%; padding: 6px 8px; border: 1px solid var(--line); border-radius: 4px; background: #0b0d11; color: var(--txt); font: inherit; }
+
 .brand {
   font-weight: 700;
   letter-spacing: 0.14em;
@@ -99,11 +114,34 @@ body {
 }
 
 .tests {
+  position: relative;
   flex: none;
   display: flex;
   align-items: center;
   gap: 8px;
 }
+
+.test-menu {
+  position: absolute;
+  z-index: 30;
+  top: 38px;
+  left: 0;
+  width: 280px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+  box-shadow: 0 8px 22px #0009;
+}
+.test-menu[hidden] { display: none; }
+.test-menu button { display: block; width: 100%; padding: 8px; border: 0; background: none; color: var(--txt); text-align: left; cursor: pointer; }
+.test-menu button:hover, .test-menu button.default { background: #232833; }
+.test-menu small { display: block; color: var(--mut); }
+#run-feedback { color: var(--red); }
+.run-progress { display: flex; align-items: center; gap: 12px; padding: 7px 22px; border-bottom: 1px solid var(--line); }
+.run-progress[hidden] { display: none; }
+.run-progress progress { width: 160px; }
+#run-current { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--mut); }
 
 .tests .btn {
   padding: 5px 11px;
@@ -1333,8 +1371,33 @@ dialog#add-dialog::backdrop {
 .diagnosis-dialog pre { max-height: 300px; overflow: auto; white-space: pre-wrap; }
 .diagnosis-dialog th, .diagnosis-dialog td { padding: 4px 10px; vertical-align: top; }
 .llm-fields { display: grid; gap: 8px; }
+.llm-fields[hidden], .llm-fields [hidden] { display: none; }
 .llm-fields label { display: grid; gap: 4px; }
 .llm-fields input:not([type="checkbox"]), .llm-fields select { width: 100%; }
+.model-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 8px; margin-bottom: 16px; }
+.model-card { padding: 14px; border: 1px solid var(--line); border-radius: 6px; color: var(--txt); background: #121b29; cursor: pointer; text-align: left; }
+.model-card:hover { border-color: #f0a64a; }
+.map-hint { margin: 0; padding: 3px 20px; color: var(--mut); font-size: 12px; }
+.project-info { padding: 3px 20px; color: var(--mut); font-size: 12px; }
+.explorer-panel, .source-panel { position: absolute; top: 12px; bottom: 12px; z-index: 7; background: #111925; border: 1px solid #344358; border-radius: 6px; overflow: auto; }
+.explorer-panel { left: 12px; width: 300px; }
+.explorer-panel.collapsed { bottom: auto; width: auto; }
+.explorer-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px; position: sticky; top: 0; background: #111925; z-index: 1; }
+#explorer-filter { width: calc(100% - 16px); margin: 4px 8px; }
+#explorer-tree { padding: 4px 8px 20px; font-size: 12px; }
+#explorer-tree details { margin-left: 12px; }
+#explorer-tree summary { cursor: pointer; overflow-wrap: anywhere; }
+.explorer-item { display: block; background: none; border: 0; color: var(--txt); cursor: pointer; text-align: left; padding: 3px 4px; overflow-wrap: anywhere; }
+.explorer-item:hover { color: #f0a64a; }
+.explorer-badge { color: #fb923c; font-size: 10px; }
+.source-panel { right: 12px; width: 40%; min-width: 300px; max-width: 85%; resize: horizontal; }
+.source-lines { font: 12px/1.5 ui-monospace, monospace; overflow: auto; }
+.source-line { white-space: pre; min-height: 1.5em; }
+.source-number { display: inline-block; width: 5em; padding-right: 8px; text-align: right; color: #8391a3; user-select: none; }
+.source-line.changed { background: #163253; }
+.source-line.failure { background: #642c35; }
+.source-line.diagnostic { box-shadow: inset 4px 0 #f0a64a; }
+.source-link { margin: 3px; }
 
 .grammar-warning { margin: 0; padding: 8px 16px; background: var(--panel); color: var(--txt); }
 .checks { position: absolute; right: 20px; bottom: 20px; width: 320px; z-index: 4; background: #121b29; border: 1px solid #344358; border-radius: 8px; }

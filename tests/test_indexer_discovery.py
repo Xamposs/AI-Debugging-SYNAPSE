@@ -96,3 +96,19 @@ def test_missing_grammar_is_reported_and_never_downloaded(
     assert summary.nodes == 0
     assert summary.skipped_files == 4
     assert _node_ids(state) == set()
+
+
+def test_data_files_do_not_create_missing_grammar_warnings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "config.json").write_text('{"key": "value"}', encoding="utf-8")
+    (root / "module.py").write_text("def f(): pass\n", encoding="utf-8")
+    monkeypatch.setattr(languages, "downloaded_languages", lambda: set())
+    state = tmp_path / "state"
+    Indexer(root, state).index()
+    with Store(db_path(state)) as store:
+        event = store.latest_event("graph.indexed")
+    assert event is not None
+    assert event.payload["missing_grammars"] == [{"language": "python", "files": 1}]

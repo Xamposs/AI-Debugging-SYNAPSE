@@ -13,9 +13,15 @@ const state = {
   refreshTimer: null,
   setupVisible: null,
   setupProjectId: null,
+  loaded: false,
 };
 
 const grid = document.getElementById("projects");
+const hubMain = document.querySelector(".hub-main");
+const modelsPage = document.getElementById("llm-dialog");
+hubMain.insertBefore(modelsPage, grid);
+const projectContainer = document.getElementById("project-frame-container");
+const projectFrame = document.getElementById("project-frame");
 const errorBox = document.getElementById("hub-error");
 const dialog = document.getElementById("add-dialog");
 const pathInput = document.getElementById("path-input");
@@ -112,7 +118,7 @@ function projectCard(project) {
 
   const actions = element("div", "actions");
   const open = element("a", "btn primary", "Open");
-  open.href = `p/${encodeURIComponent(project.id)}/`;
+  open.href = `#/p/${encodeURIComponent(project.id)}`;
   actions.append(open);
   const remove = element("button", "btn danger", "Remove");
   remove.type = "button";
@@ -155,12 +161,44 @@ async function refreshProjects() {
   try {
     const projects = await api("api/projects");
     state.projects = Array.isArray(projects) ? projects : [];
+    state.loaded = true;
     showError("");
-    renderProjects();
+    document.getElementById("projects-retry").hidden = true;
+    renderRoute();
   } catch (error) {
     showError(`Could not load projects: ${error.message}`);
+    document.getElementById("projects-retry").hidden = false;
+    if (!state.projects.length) grid.replaceChildren();
   }
 }
+
+let previousRoute = null;
+function renderRoute() {
+  const route = location.hash || "#/";
+  const match = /^#\/p\/([^/]+)$/.exec(route);
+  let projectId = null;
+  try { projectId = match ? decodeURIComponent(match[1]) : null; } catch (error) { projectId = null; }
+  hubMain.hidden = Boolean(projectId);
+  projectContainer.hidden = !projectId;
+  const current = document.getElementById("current-project");
+  current.hidden = !projectId;
+  if (projectId) {
+    current.textContent = state.projects.find((project) => project.id === projectId)?.name || "Project";
+    if (projectFrame.dataset.projectId !== projectId) {
+      projectFrame.dataset.projectId = projectId;
+      projectFrame.src = `/p/${encodeURIComponent(projectId)}/`;
+    }
+  } else {
+    state.setupVisible = route === "#/setup" || (state.projects.length === 0 && route !== "#/models");
+    modelsPage.hidden = route !== "#/models";
+    if (state.loaded) renderProjects();
+    if (route === "#/models" && previousRoute !== route && window.openModels) window.openModels();
+  }
+  previousRoute = route;
+}
+window.addEventListener("hashchange", renderRoute);
+window.addEventListener("DOMContentLoaded", renderRoute);
+document.getElementById("projects-retry").addEventListener("click", refreshProjects);
 
 async function removeProject(project) {
   const ok = window.confirm(
@@ -324,7 +362,7 @@ function startPolling(projectId) {
           state.setupProjectId = projectId;
           await refreshProjects();
         } else {
-          location.href = `p/${encodeURIComponent(projectId)}/`;
+          location.hash = `#/p/${encodeURIComponent(projectId)}`;
         }
         return;
       }
@@ -379,17 +417,16 @@ async function renderSetup() {
   } catch (error) { container.textContent = `Could not load setup: ${error.message}`; }
 }
 
-document.getElementById("setup-open").addEventListener("click", () => {
-  state.setupVisible = !state.setupVisible;
-  renderProjects();
+document.getElementById("setup-add").addEventListener("click", () => {
+  location.hash = "#/setup";
+  openDialog();
 });
-document.getElementById("setup-add").addEventListener("click", openDialog);
 document.getElementById("setup-project").addEventListener("change", (event) => {
   state.setupProjectId = event.target.value;
   renderSetup();
 });
 document.getElementById("setup-model").addEventListener("click", () => {
-  document.getElementById("llm-open").click();
+  location.hash = "#/models";
 });
 
 // ---------------------------------------------------------------------------
@@ -430,8 +467,11 @@ init();
 
 document.getElementById("quit-synapse").addEventListener("click", async () => {
   if (!window.confirm("Quit SYNAPSE?")) return;
+  const button = document.getElementById("quit-synapse");
+  button.textContent = "Stopping…";
+  button.disabled = true;
   try {
     await api("api/shutdown", {method: "POST"});
-    document.body.textContent = "SYNAPSE has stopped. You can close this window.";
-  } catch (error) { showError(`Could not quit: ${error.message}`); }
+    document.body.textContent = "SYNAPSE is stopping. You can close this window.";
+  } catch (error) { button.disabled = false; button.textContent = "Quit SYNAPSE"; showError(`Could not quit: ${error.message}`); }
 });

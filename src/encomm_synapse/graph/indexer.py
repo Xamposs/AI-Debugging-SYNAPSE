@@ -14,6 +14,7 @@ from pathlib import Path, PurePosixPath
 
 import tree_sitter as ts
 
+from encomm_synapse import jobs, proc
 from encomm_synapse.graph import languages
 from encomm_synapse.graph.python_resolve import resolve_references
 from encomm_synapse.model import Edge, EdgeKind, IndexSummary, Node, NodeChange, NodeKind
@@ -42,6 +43,9 @@ SKIP_DIRS = frozenset(
 )
 
 RESOLVABLE_KINDS: frozenset[str] = frozenset({"function", "method", "class"})
+DATA_LANGUAGES = frozenset(
+    {"css", "csv", "diff", "html", "json", "markdown", "toml", "vimdoc", "yaml", "xml"}
+)
 
 
 @dataclass(frozen=True)
@@ -65,34 +69,34 @@ def _line_count(data: bytes) -> int:
     return data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0)
 
 
-def _git_candidates(root: Path) -> list[str] | None:
+def _git_candidates(root: Path, state: Path | None = None) -> list[str] | None:
     """Return git-tracked and untracked-but-not-ignored paths, or None to fall back."""
     try:
-        check = subprocess.run(
-            ["git", "-C", str(root), "rev-parse", "--is-inside-work-tree"],
-            capture_output=True,
-            check=False,
-        )
-    except OSError:
+        command = ["git", "-C", str(root), "rev-parse", "--is-inside-work-tree"]
+        if state is None:
+            check = proc.run(command, capture_output=True, check=False)
+        else:
+            check = jobs.run(command, state, timeout=30)
+    except (OSError, subprocess.SubprocessError):
         return None
     if check.returncode != 0 or check.stdout.strip() != b"true":
         return None
     try:
-        listing = subprocess.run(
-            [
-                "git",
-                "-C",
-                str(root),
-                "ls-files",
-                "-z",
-                "--cached",
-                "--others",
-                "--exclude-standard",
-            ],
-            capture_output=True,
-            check=False,
-        )
-    except OSError:
+        command = [
+            "git",
+            "-C",
+            str(root),
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ]
+        if state is None:
+            listing = proc.run(command, capture_output=True, check=False)
+        else:
+            listing = jobs.run(command, state, timeout=30)
+    except (OSError, subprocess.SubprocessError):
         return None
     if listing.returncode != 0:
         return None
@@ -111,8 +115,8 @@ def _walk_candidates(root: Path) -> list[str]:
     return found
 
 
-def _discover(root: Path) -> list[str]:
-    candidates = _git_candidates(root)
+def _discover(root: Path, state: Path | None = None) -> list[str]:
+    candidates = _git_candidates(root, state)
     if candidates is None:
         candidates = _walk_candidates(root)
     normalized = {rel.replace("\\", "/") for rel in candidates}
@@ -456,7 +460,7 @@ class Indexer:
             existing = {record.path: record for record in store.files()}
             versions = {path: sha for _, path, sha in store.file_versions()}
             snapshot_contents: dict[str, bytes | None] = {}
-            candidates = _discover(self.root)
+            candidates = _discover(self.root, self.state_dir)
             registry = languages.LanguageRegistry()
 
             reparsed_files = 0
@@ -501,6 +505,7 @@ class Indexer:
                 if lang is None or plan is None:
                     if (
                         lang is not None
+                        and lang not in DATA_LANGUAGES
                         and len(data) <= languages.MAX_FILE_BYTES
                         and lang in registry.missing_grammars
                     ):

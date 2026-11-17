@@ -9,11 +9,13 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from encomm_synapse import proc
 from encomm_synapse.analysis import current_test_state, suspects
 from encomm_synapse.paths import db_path
 from encomm_synapse.runner.adapters import Adapter, TestConfig
 from encomm_synapse.runner.formats import parse_go_json, parse_libtest, parse_trx
 from encomm_synapse.runner.junit import CaseResult, parse_junit
+from encomm_synapse.runner.progress import RunProgress
 from encomm_synapse.runner.selection import selection_args
 from encomm_synapse.runner.shadow import sync_shadow
 from encomm_synapse.store import Store
@@ -56,6 +58,7 @@ def run_adapters(
         RunSummary,
         _ingest,
         _install_plugin,
+        _install_progress_plugin,
         _kill_tree,
         _prune,
         _supports_tracing,
@@ -97,6 +100,9 @@ def run_adapters(
 
     with log.open("wb") as log_file:
         for adapter in adapters:
+            if runner._cancelled.is_set():
+                errors[adapter.name] = "cancelled"
+                break
             if not adapter.available:
                 errors[adapter.name] = f"{adapter.missing_tool or adapter.name} not found"
                 continue
@@ -109,6 +115,16 @@ def run_adapters(
                         "adapter": adapter.name,
                         "count": known_tests,
                         "reason": "too many tests; run manually",
+                    },
+                )
+                continue
+            if full_run and trigger in {"auto", "affected", "failed"}:
+                runner._append(
+                    "test.selection.skipped",
+                    {
+                        "adapter": adapter.name,
+                        "count": len(selection or []),
+                        "reason": "the adapter cannot select these tests",
                     },
                 )
                 continue
@@ -139,16 +155,37 @@ def run_adapters(
                 env = runner.process_environment()
                 env.update(extra_env)
                 env["PYTHONDONTWRITEBYTECODE"] = "1"
-                if adapter.name == "pytest" and _supports_tracing(adapter.python):
-                    plugin = _install_plugin(state)
+                temporary = state / f"t-{run_id}-{index}"
+                temporary.mkdir(parents=True, exist_ok=True)
+                env.update(
+                    {"TEMP": str(temporary), "TMP": str(temporary), "TMPDIR": str(temporary)}
+                )
+                progress: RunProgress | None = None
+                if adapter.name == "pytest":
+                    plugin = _install_progress_plugin(state)
                     command = steps[-1]
                     command.insert(command.index("pytest") + 1, "-p")
-                    command.insert(command.index("pytest") + 2, "synapse_trace")
+                    command.insert(command.index("pytest") + 2, "synapse_progress")
+                    if _supports_tracing(adapter.python, state):
+                        _install_plugin(state)
+                        command.insert(command.index("pytest") + 1, "-p")
+                        command.insert(command.index("pytest") + 2, "synapse_trace")
+                        env["SYNAPSE_TRACE_OUT"] = str(trace)
+                        traced = True
+                    command.append(f"--basetemp={temporary / 'p'}")
                     env["PYTHONPATH"] = os.pathsep.join(
                         [str(plugin), *([env["PYTHONPATH"]] if env.get("PYTHONPATH") else [])]
                     )
-                    env["SYNAPSE_TRACE_OUT"] = str(trace)
-                    traced = True
+                    progress_path = state / f"progress-{run_id}-{index}.jsonl"
+                    progress_path.unlink(missing_ok=True)
+                    env["SYNAPSE_PROGRESS_OUT"] = str(progress_path)
+                    progress = RunProgress(
+                        progress_path,
+                        run_id,
+                        lambda payload: runner._append("test.progress", payload),
+                    )
+                    runner._progress = progress
+                    progress.start()
                 if runner.extra_pythonpath:
                     env["PYTHONPATH"] = os.pathsep.join(
                         [
@@ -159,15 +196,22 @@ def run_adapters(
                 output = b""
                 failed_step = False
                 for step_index, command in enumerate(steps):
+                    if runner._cancelled.is_set():
+                        errors[adapter.name] = "cancelled"
+                        failed_step = True
+                        break
                     try:
-                        process = subprocess.Popen(
+                        process = proc.popen(
                             command,
+                            long_job=True,
                             cwd=working,
                             env=env,
                             stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT,
+                            start_new_session=os.name != "nt",
                         )
+                        runner.track_process(process)
                         try:
                             output, _ = process.communicate(timeout=config.timeout_s)
                         except subprocess.TimeoutExpired:
@@ -178,6 +222,12 @@ def run_adapters(
                             log_file.write(output)
                             log_file.write(b"\n[test run timed out]\n")
                             log_file.flush()
+                            failed_step = True
+                            break
+                        finally:
+                            runner.clear_process(process)
+                        if runner._cancelled.is_set():
+                            errors[adapter.name] = "cancelled"
                             failed_step = True
                             break
                     except OSError as exc:
@@ -193,16 +243,20 @@ def run_adapters(
                         errors[adapter.name] = f"{adapter.name} build step failed: {tail}"
                         failed_step = True
                         break
-                if failed_step:
+                completed = progress.finish() if progress is not None else []
+                if failed_step and not runner._cancelled.is_set():
                     continue
-                try:
-                    cases = _collect(
-                        adapter, junit, trx_path, working, output.decode("utf-8", "replace")
-                    )
-                except (OSError, ET.ParseError, ValueError) as exc:
-                    errors[adapter.name] = str(exc)
-                    continue
-                if process.returncode != 0 and not cases:
+                if runner._cancelled.is_set():
+                    cases = completed
+                else:
+                    try:
+                        cases = _collect(
+                            adapter, junit, trx_path, working, output.decode("utf-8", "replace")
+                        )
+                    except (OSError, ET.ParseError, ValueError) as exc:
+                        errors[adapter.name] = str(exc)
+                        continue
+                if not runner._cancelled.is_set() and process.returncode != 0 and not cases:
                     tail = output.decode("utf-8", "replace")[-2000:]
                     errors[adapter.name] = f"{adapter.name} failed without test results: {tail}"
                     continue
@@ -250,6 +304,8 @@ def run_adapters(
             "duration_ms": duration,
             "totals": totals,
             "error": error,
+            "cancelled": runner._cancelled.is_set(),
+            "selection": selection,
         },
     )
     runner._append(

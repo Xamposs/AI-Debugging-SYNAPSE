@@ -17,6 +17,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from encomm_synapse import jobs, proc
 from encomm_synapse.llm.config import load_config as load_llm_config
 from encomm_synapse.llm.config import redact, secrets
 from encomm_synapse.paths import db_path
@@ -415,8 +416,9 @@ class RuntimeService:
         environment = os.environ.copy()
         environment["PYTHONUNBUFFERED"] = "1"
         environment["PYTHONDONTWRITEBYTECODE"] = "1"
-        process = subprocess.Popen(
+        process = proc.popen(
             [*prefix, *chosen[1:]],
+            long_job=True,
             cwd=self.root,
             env=environment,
             stdout=subprocess.PIPE,
@@ -424,7 +426,9 @@ class RuntimeService:
             text=True,
             encoding="utf-8",
             errors="replace",
+            start_new_session=os.name != "nt",
         )
+        jobs.register(process, self.state)
         self.process = process
         collector = TraceCollector(
             lambda block: record(self.root, self.state, block, config_dir=self.config_dir)
@@ -434,17 +438,20 @@ class RuntimeService:
         except (OSError, ValueError):
             hidden = []
         assert process.stdout is not None
-        with log.open("w", encoding="utf-8", newline="\n") as stream:
-            for line in process.stdout:
-                safe = redact(line, hidden)
-                stream.write(safe)
-                stream.flush()
-                if echo:
-                    sys.stdout.write(safe)
-                    sys.stdout.flush()
-                collector.line(safe.rstrip("\r\n"))
-        collector.flush(final=True)
-        return process.wait()
+        try:
+            with log.open("w", encoding="utf-8", newline="\n") as stream:
+                for line in process.stdout:
+                    safe = redact(line, hidden)
+                    stream.write(safe)
+                    stream.flush()
+                    if echo:
+                        sys.stdout.write(safe)
+                        sys.stdout.flush()
+                    collector.line(safe.rstrip("\r\n"))
+            collector.flush(final=True)
+            return process.wait()
+        finally:
+            jobs.unregister(process)
 
     def launch_background(self) -> None:
         if self.command_thread is not None and self.command_thread.is_alive():

@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import os
 import shutil
-import subprocess
 import sys
 from pathlib import Path
 
+from encomm_synapse import proc
 from encomm_synapse.server.app import WEB_DIR
 
 
@@ -50,7 +50,7 @@ def install(autostart: bool) -> int:
             "$s.IconLocation=" + _ps(str(WEB_DIR / "synapse.ico")) + ";"
             "$s.WindowStyle=7;$s.Save()"
         )
-        subprocess.run(
+        proc.run(
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script], check=True
         )
         print(f"installed: {target}")

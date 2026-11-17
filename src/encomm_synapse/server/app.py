@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
@@ -18,7 +19,9 @@ from encomm_synapse.live import LiveIndexer
 from encomm_synapse.model import Edge, Node, NodeChange
 from encomm_synapse.paths import db_path
 from encomm_synapse.server.diagnosis import DiagnosisService, install_diagnosis_api
+from encomm_synapse.server.explorer import install_explorer
 from encomm_synapse.server.isolation import IsolationService, install_isolation_api
+from encomm_synapse.server.responsiveness import install_busy_handling
 from encomm_synapse.server.security import guard_websocket, install_http_guard
 from encomm_synapse.server.tests import TestService, install_test_api
 from encomm_synapse.store import Store
@@ -83,20 +86,27 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        if live is not None:
-            live.start()
-        check_service.schedule(0.0)
-        runtime_service.start()
-        try:
-            yield
-        finally:
+        def start() -> None:
+            if live is not None:
+                live.start()
+            check_service.schedule(0.0)
+            runtime_service.start()
+
+        def stop() -> None:
             service.stop()
             check_service.stop()
             runtime_service.stop()
             if live is not None:
                 live.stop()
 
+        await asyncio.to_thread(start)
+        try:
+            yield
+        finally:
+            await asyncio.to_thread(stop)
+
     app = FastAPI(title="SYNAPSE", version=encomm_synapse.__version__, lifespan=lifespan)
+    install_busy_handling(app)
     app.state.test_service = service
     app.state.check_service = check_service
     app.state.runtime_service = runtime_service
@@ -128,6 +138,7 @@ def create_app(
     install_test_api(app, service)
     install_diagnosis_api(app, diagnosis_service)
     install_isolation_api(app, isolation_service)
+    install_explorer(app, root, state_dir)
 
     @app.get("/")
     def index_page() -> FileResponse:
@@ -282,15 +293,13 @@ def create_app(
         if hosts is not None and not await guard_websocket(websocket, hosts):
             return
         await websocket.accept()
-        with Store(db_path(state_dir)) as store:
-            seq = store.latest_seq() if after is None else after
-            pending = store.events_since(seq)
-        try:
-            for event in pending:
-                await websocket.send_text(event.model_dump_json())
-                seq = event.seq
-        except (WebSocketDisconnect, RuntimeError):
-            return
+
+        def read_events(cursor: int | None) -> tuple[int, list[Any]]:
+            with Store(db_path(state_dir), timeout=1.0) as store:
+                current = store.latest_seq() if cursor is None else cursor
+                return current, store.events_since(current)
+
+        seq = after
 
         disconnected = asyncio.Event()
 
@@ -306,8 +315,15 @@ def create_app(
         pump_task = asyncio.create_task(pump())
         try:
             while not disconnected.is_set():
-                with Store(db_path(state_dir)) as store:
-                    pending = store.events_since(seq)
+                try:
+                    seq, pending = await asyncio.to_thread(read_events, seq)
+                except sqlite3.OperationalError as exc:
+                    if "locked" not in str(exc).lower() and "busy" not in str(exc).lower():
+                        raise
+                    await websocket.send_json({"type": "store.busy", "message": "busy, retrying"})
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(disconnected.wait(), timeout=WS_POLL_S)
+                    continue
                 for event in pending:
                     try:
                         await websocket.send_text(event.model_dump_json())

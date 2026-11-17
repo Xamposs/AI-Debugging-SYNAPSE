@@ -16,6 +16,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from encomm_synapse import jobs, proc
 from encomm_synapse.checks.parsers import parse, relative_path
 from encomm_synapse.llm.config import load_config as load_llm_config
 from encomm_synapse.llm.config import redact, secrets
@@ -264,20 +265,24 @@ def current(state: Path, path: str | None = None) -> list[dict[str, Any]]:
 def _execute(
     command: list[str], cwd: Path, env: dict[str, str], timeout: float
 ) -> tuple[bytes, bytes, int]:
-    process = subprocess.Popen(
+    process = proc.popen(
         command,
+        long_job=True,
         cwd=cwd,
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         start_new_session=os.name != "nt",
     )
+    jobs.register(process, Path(env["TMP"]))
     try:
         stdout, stderr = process.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         _kill_tree(process)
         process.communicate()
         raise
+    finally:
+        jobs.unregister(process)
     assert process.returncode is not None
     return stdout, stderr, process.returncode
 

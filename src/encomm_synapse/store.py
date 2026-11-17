@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections.abc import Iterable, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -14,6 +15,7 @@ from typing import Any, Self, cast
 from encomm_synapse.model import Edge, EdgeKind, Event, Node, NodeKind
 
 SCHEMA_VERSION = "5"
+STORE_TIMEOUT: ContextVar[float] = ContextVar("store_timeout", default=5.0)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -188,13 +190,14 @@ class ImportRecord:
 class Store:
     """Context-managed SQLite store; the connection is closed on exit."""
 
-    def __init__(self, db: Path) -> None:
+    def __init__(self, db: Path, *, timeout: float | None = None) -> None:
         self.db = db
+        self.timeout = STORE_TIMEOUT.get() if timeout is None else timeout
         self._conn: sqlite3.Connection | None = None
 
     def __enter__(self) -> Self:
         self.db.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(self.db)
+        conn = sqlite3.connect(self.db, timeout=self.timeout)
         conn.row_factory = sqlite3.Row
         try:
             row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
@@ -202,7 +205,9 @@ class Store:
             row = None
         if row is None or row["value"] != SCHEMA_VERSION:
             # Schema creation and its version marker must be serialized across processes.
-            lock = sqlite3.connect(self.db.with_name(self.db.name + ".schema-lock"), timeout=30)
+            lock = sqlite3.connect(
+                self.db.with_name(self.db.name + ".schema-lock"), timeout=self.timeout
+            )
             try:
                 lock.execute("BEGIN IMMEDIATE")
                 if conn.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
@@ -214,8 +219,6 @@ class Store:
         else:
             if conn.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
                 conn.execute("PRAGMA journal_mode=WAL")
-            self._prepare_schema(conn)
-            conn.commit()
         self._conn = conn
         return self
 
@@ -632,25 +635,28 @@ class Store:
         return int(row[0]), int(row[1])
 
     def set_test_statuses(self, rows: Iterable[tuple[str, str, str, str, str | None]]) -> None:
-        """Upsert ``(test_id, status, run_id, finished_at, detail)`` rows in one transaction."""
+        """Upsert statuses and history in transactions of at most 200 tests."""
         data = list(rows)
-        self._db().executemany(
-            "INSERT INTO test_status (test_id, status, run_id, finished_at, detail)"
-            " VALUES (?, ?, ?, ?, ?)"
-            " ON CONFLICT(test_id) DO UPDATE SET status = excluded.status,"
-            " run_id = excluded.run_id, finished_at = excluded.finished_at,"
-            " detail = excluded.detail",
-            data,
-        )
-        self._db().executemany(
-            "INSERT INTO test_history (seq, test_id, status, run_id, detail)"
-            " VALUES (?, ?, ?, ?, ?)",
-            [
-                (self.latest_seq(), test_id, status, run_id, detail)
-                for test_id, status, run_id, _, detail in data
-            ],
-        )
-        self._db().commit()
+        for offset in range(0, len(data), 200):
+            batch = data[offset : offset + 200]
+            seq = self.latest_seq()
+            self._db().executemany(
+                "INSERT INTO test_status (test_id, status, run_id, finished_at, detail)"
+                " VALUES (?, ?, ?, ?, ?)"
+                " ON CONFLICT(test_id) DO UPDATE SET status = excluded.status,"
+                " run_id = excluded.run_id, finished_at = excluded.finished_at,"
+                " detail = excluded.detail",
+                batch,
+            )
+            self._db().executemany(
+                "INSERT INTO test_history (seq, test_id, status, run_id, detail)"
+                " VALUES (?, ?, ?, ?, ?)",
+                [
+                    (seq, test_id, status, run_id, detail)
+                    for test_id, status, run_id, _, detail in batch
+                ],
+            )
+            self._db().commit()
 
     def add_rerun_history(self, run_id: str, statuses: Mapping[str, str]) -> None:
         """Record the rerun without replacing the original current failure."""
