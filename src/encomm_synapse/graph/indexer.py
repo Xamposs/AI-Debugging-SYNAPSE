@@ -44,7 +44,23 @@ SKIP_DIRS = frozenset(
 
 RESOLVABLE_KINDS: frozenset[str] = frozenset({"function", "method", "class"})
 DATA_LANGUAGES = frozenset(
-    {"css", "csv", "diff", "html", "json", "markdown", "toml", "vimdoc", "yaml", "xml"}
+    {
+        "css",
+        "csv",
+        "diff",
+        "html",
+        "json",
+        "markdown",
+        "toml",
+        "vimdoc",
+        "yaml",
+        "xml",
+        "ini",
+        "properties",
+        "requirements",
+        "bibtex",
+        "rst",
+    }
 )
 
 

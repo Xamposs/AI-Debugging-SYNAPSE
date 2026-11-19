@@ -234,36 +234,71 @@ def _identity(row: dict[str, Any]) -> tuple[str, str, str, str]:
     return (str(row["checker"]), str(row["path"]), str(row.get("code") or ""), str(row["message"]))
 
 
-def _baselines(store: Store, *, reset: bool = False) -> dict[str, int]:
-    """Append baseline events for old projects, or reset to the latest complete runs."""
+Baselines = dict[str, tuple[int, frozenset[tuple[str, str, str]]]]
+
+
+def _findings(conn: Any, checker: str, run_seq: int) -> list[list[str]]:
+    """Identities (path, code, message) recorded for one checker run; lines are ignored."""
+    rows = conn.execute(
+        "SELECT path, code, message FROM diagnostics WHERE checker = ? AND run_seq = ?",
+        (checker, run_seq),
+    )
+    unique = {(str(row[0]), str(row[1] or ""), str(row[2])) for row in rows}
+    return [list(item) for item in sorted(unique)]
+
+
+def _baselines(store: Store, *, reset: bool = False) -> Baselines:
+    """Return each checker's baseline: the run it was taken from and the findings it holds.
+
+    A baseline is created from the checker's latest completed run when none exists, when
+    the user resets it, or when an older SYNAPSE recorded one without its findings (such a
+    baseline can point at a run whose rows no longer match, so it is taken again).
+    """
     conn = store._db()
     conn.execute("BEGIN IMMEDIATE")
     try:
         events = store.events_since(0)
-        baselines: dict[str, int] = {}
-        completed: dict[str, list[int]] = {}
+        baselines: Baselines = {}
+        legacy: set[str] = set()
+        completed: dict[str, int] = {}
         for event in events:
             if event.type == "checks.baseline":
-                baselines.update(event.payload.get("checkers", {}))
+                findings = event.payload.get("findings")
+                for name, seq in event.payload.get("checkers", {}).items():
+                    if isinstance(findings, dict) and isinstance(findings.get(name), list):
+                        identities = frozenset(
+                            (str(item[0]), str(item[1]), str(item[2]))
+                            for item in findings[name]
+                            if isinstance(item, list) and len(item) == 3
+                        )
+                        baselines[name] = (int(seq), identities)
+                        legacy.discard(name)
+                    else:
+                        legacy.add(name)
             elif event.type == "checks.finished":
                 for name, info in event.payload.get("checkers", {}).items():
                     if info.get("complete"):
-                        completed.setdefault(name, []).append(event.seq)
+                        completed[name] = event.seq
         updates = {
-            name: (seqs[-1] if reset else seqs[0])
-            for name, seqs in completed.items()
-            if reset or name not in baselines
+            name: seq
+            for name, seq in completed.items()
+            if reset or name not in baselines or name in legacy
         }
         if updates:
+            snapshot = {name: _findings(conn, name, seq) for name, seq in updates.items()}
             conn.execute(
                 "INSERT INTO events (ts, type, payload) VALUES (?, ?, ?)",
                 (
                     datetime.now(UTC).isoformat(),
                     "checks.baseline",
-                    json.dumps({"checkers": updates}),
+                    json.dumps({"checkers": updates, "findings": snapshot}),
                 ),
             )
-            baselines.update(updates)
+            for name, seq in updates.items():
+                baselines[name] = (
+                    seq,
+                    frozenset((item[0], item[1], item[2]) for item in snapshot[name]),
+                )
         conn.commit()
         return baselines
     except Exception:
@@ -274,7 +309,7 @@ def _baselines(store: Store, *, reset: bool = False) -> dict[str, int]:
 def reset_baseline(state: Path) -> dict[str, int]:
     """Treat each checker's latest completed snapshot as its new baseline."""
     with Store(db_path(state)) as store:
-        return _baselines(store, reset=True)
+        return {name: seq for name, (seq, _) in _baselines(store, reset=True).items()}
 
 
 def current(state: Path, path: str | None = None) -> list[dict[str, Any]]:
@@ -308,11 +343,13 @@ def current(state: Path, path: str | None = None) -> list[dict[str, Any]]:
         first_seq = first.get(_identity(row))
         if first_seq is None:
             first_seq = int(row["run_seq"])
+        base_seq, base_findings = baselines.get(row["checker"], (0, frozenset()))
+        identity = (str(row["path"]), str(row.get("code") or ""), str(row["message"]))
         result.append(
             {
                 **row,
                 "first_seq": first_seq,
-                "baseline": first_seq <= baselines.get(row["checker"], 0),
+                "baseline": identity in base_findings and first_seq <= base_seq,
             }
         )
     return result

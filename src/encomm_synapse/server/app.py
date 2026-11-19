@@ -192,6 +192,13 @@ def create_app(
             pending = store.events_since(after)
         return [event.model_dump() for event in pending[:MAX_EVENTS]]
 
+    @app.get("/api/feed")
+    def live_feed(after: int = 0, limit: int = 200) -> list[dict[str, Any]]:
+        from encomm_synapse.feed import recent
+
+        with Store(db_path(state_dir)) as store:
+            return recent(store, after, max(1, min(limit, 500)))
+
     @app.get("/api/changes/{seq}/diff", response_class=PlainTextResponse)
     def diff(seq: int, node_id: str | None = None) -> PlainTextResponse:
         from encomm_synapse.live.snapshots import change_diff

@@ -29,6 +29,15 @@
           <button type="button" data-run="failed"><b>Failed tests</b><small>Run currently failing tests again.</small></button>
           <button type="button" data-run="full"><b>Full suite</b><small id="full-run-detail">Run every test.</small></button>
           <button type="button" data-run="map"><b>Map tests</b><small>Run tests and map their coverage.</small></button>
+          <label class="run-limit">Stop a run after
+            <select id="run-limit" aria-label="Stop a test run after">
+              <option value="">Never</option>
+              <option value="600">10 min</option>
+              <option value="1800">30 min</option>
+              <option value="3600">60 min</option>
+              <option value="7200">120 min</option>
+            </select>
+          </label>
           <span id="run-feedback" role="status"></span>
         </div>
         <button class="btn" id="diagnose-open" type="button">Diagnose</button>
@@ -42,7 +51,7 @@
       </div>
     </header>
 
-    <section id="run-summary" class="run-summary" hidden role="status"><span id="run-summary-text"></span> <button id="summary-show-log" class="btn" type="button">Show log</button> <button id="run-summary-dismiss" class="btn" type="button">Dismiss</button></section>
+    <section id="run-summary" class="run-summary" hidden role="status"><span id="run-summary-text"></span> <button id="run-summary-again" class="btn" type="button" hidden>Run again without limit</button> <button id="summary-show-log" class="btn" type="button">Show log</button> <button id="run-summary-dismiss" class="btn" type="button">Dismiss</button></section>
 
     <section class="run-progress" id="run-progress" hidden aria-live="polite">
       <span id="run-progress-text">Starting tests…</span>

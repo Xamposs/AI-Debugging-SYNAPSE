@@ -26,7 +26,9 @@ async function showDiagnosis(result) {
   const reproVerified = Boolean(result.repro_test) && (result.answers || []).some(
     (answer) => answer.role === result.winner && answer.verdict === "fixed_with_repro",
   );
-  diagnosisStatus.textContent = reproVerified
+  diagnosisStatus.textContent = result.root_cause_in_test
+    ? `The model thinks the test itself is wrong (${result.root_cause_node}). SYNAPSE never changes tests — check the test.`
+    : reproVerified
     ? "The reproduction fails before the patch and passes afterward"
     : (messages[result.status] || result.status);
   if (result.root_cause_node) {

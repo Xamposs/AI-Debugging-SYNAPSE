@@ -14,7 +14,7 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from encomm_synapse.analysis import current_test_state, select_tests
 from encomm_synapse.paths import db_path
@@ -57,6 +57,7 @@ class UpdateConfig(BaseModel):
 
     command: list[str] | None = None
     auto_run: bool | None = None
+    manual_limit_s: float | None = Field(default=None, gt=0)
 
 
 class TestService:
@@ -143,6 +144,8 @@ class TestService:
             ],
             "command": list(adapter.command) if adapter is not None else None,
             "auto_run": auto_run_enabled(config, adapter),
+            "manual_limit_s": config.manual_limit_s,
+            "auto_limit_s": config.timeout_s,
             "selection": selection,
             "coverage_tests": coverage_tests,
             "coverage_nodes": coverage_nodes,
@@ -425,12 +428,16 @@ def update_config(service: TestService, body: UpdateConfig) -> dict[str, Any]:
     current = service.config()
     command = body.command if "command" in body.model_fields_set else current.command
     auto_run = body.auto_run if body.auto_run is not None else current.auto_run
+    manual_limit_s = (
+        body.manual_limit_s if "manual_limit_s" in body.model_fields_set else current.manual_limit_s
+    )
     service.set_config(
         TestConfig(
             command=command,
             auto_run=auto_run,
             timeout_s=current.timeout_s,
             rerun_failed=current.rerun_failed,
+            manual_limit_s=manual_limit_s,
         )
     )
     return service.status()

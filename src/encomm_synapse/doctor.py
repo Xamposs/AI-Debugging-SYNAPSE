@@ -22,7 +22,23 @@ from encomm_synapse.runner.adapters import (
 )
 
 INFORMATIONAL_GRAMMARS = frozenset(
-    {"json", "yaml", "toml", "csv", "markdown", "vimdoc", "diff", "html", "xml", "css"}
+    {
+        "json",
+        "yaml",
+        "toml",
+        "csv",
+        "markdown",
+        "vimdoc",
+        "diff",
+        "html",
+        "xml",
+        "css",
+        "ini",
+        "properties",
+        "requirements",
+        "bibtex",
+        "rst",
+    }
 )
 
 

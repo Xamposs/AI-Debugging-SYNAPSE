@@ -159,7 +159,7 @@ async function loadExplorer() {
   try {
     const response = await fetch("api/explorer"); if (!response.ok) throw new Error("Could not load files.");
     const data = await response.json();
-    const dataTypes = new Set(["css", "csv", "diff", "html", "json", "md", "markdown", "toml", "vimdoc", "yaml", "yml", "xml"]);
+    const dataTypes = new Set(["css", "csv", "diff", "html", "json", "md", "markdown", "toml", "vimdoc", "yaml", "yml", "xml", "ini", "cfg", "properties", "txt", "rst"]);
     const presentTypes = [...new Set(data.files.map((path) => path.split(".").pop().toLowerCase()).filter((ext) => dataTypes.has(ext)))].sort();
     document.getElementById("unmapped-data").textContent = presentTypes.length ? `Data and markup (listed in Explorer, not mapped as code): ${presentTypes.join(", ")}.` : "Data and markup files are listed in Explorer; they are not mapped as code.";
     explorerNodes = new Map(data.nodes.map((node) => [node.id, node]));

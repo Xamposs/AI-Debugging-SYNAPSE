@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from encomm_synapse.analysis import current_test_state
 from encomm_synapse.diagnosis.context import build_context, node_source
+from encomm_synapse.diagnosis.verify import _test_path as _is_test_file
 from encomm_synapse.diagnosis.verify import verify_patch
 from encomm_synapse.llm.client import LlmError, complete
 from encomm_synapse.llm.config import LlmConfig, Provider, redact, secrets, select_mode
@@ -535,15 +536,21 @@ def diagnose(
             ),
             None,
         )
+    root_cause = winner.get("root_cause_node") if winner else None
+    in_test = isinstance(root_cause, str) and _is_test_file(root_cause.split("::", 1)[0])
     result: dict[str, Any] = _sanitize(
         {
             "id": identifier,
             "mode": selected_mode,
             "status": status,
             "winner": winner.get("role") if winner else None,
-            "root_cause_node": winner.get("root_cause_node") if winner else None,
+            "root_cause_node": root_cause,
+            "root_cause_in_test": in_test and not patch,
             "explanation": winner.get("explanation") if winner else None,
-            "repro_test": winner.get("repro_test") if winner else None,
+            # A reproduction of a wrong test only calls that test again: it proves nothing.
+            "repro_test": winner.get("repro_test")
+            if winner and not (in_test and not patch)
+            else None,
             "root_cause_location": location,
             "patch_path": str(directory / "winner.patch") if patch else None,
             "patch_changed_lines": _changed_lines(patch),

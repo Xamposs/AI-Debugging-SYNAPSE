@@ -52,6 +52,28 @@ def sync_account(preset: Preset, config_dir: Path, *, connected: bool | None = N
             config.providers[name] = Provider(kind="cli", cli=preset, base_url="", model=model)
             changed = True
 
+        # Keep the account's models in the order the CLI lists them now (newest first for
+        # Codex); models the CLI no longer lists stay (a role may use them) but go last.
+        own = [
+            name
+            for name, provider in config.providers.items()
+            if provider.kind == "cli" and provider.cli == preset
+        ]
+        current = [provider_name(preset, model) for model in models]
+        ordered = [name for name in current if name in own] + [
+            name for name in own if name not in current
+        ]
+        if own and ordered != own:
+            first = list(config.providers).index(own[0])
+            rest = [
+                (name, provider)
+                for name, provider in config.providers.items()
+                if name not in set(own)
+            ]
+            block = [(name, config.providers[name]) for name in ordered]
+            config.providers = dict(rest[:first] + block + rest[first:])
+            changed = True
+
         if config.roles.a is None:
             account_names = [
                 name

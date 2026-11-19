@@ -785,23 +785,35 @@ async function loadView(keepCamera) {
   }
 }
 
-async function loadFeed() {
-  const after = Math.max(0, state.viewSeq - MAX_EVENTS);
+async function loadFeed(after = 0) {
   try {
-    const response = await fetch(`api/events?after=${after}`);
+    const response = await fetch(`api/feed?after=${after}&limit=200`);
     if (!response.ok) return;
-    const events = await response.json();
-    for (const event of events) {
-      if (event.type !== "node.changed") continue;
-      const stamp = Date.parse(event.ts);
-      state.changeTimes.push(Number.isNaN(stamp) ? Date.now() : stamp);
-      const changes = Array.isArray(event.payload.changes) ? event.payload.changes : [];
-      for (const change of changes) addFeedRow(event.seq, event.ts, change);
+    const rows = await response.json();
+    for (const row of rows.slice().reverse()) {
+      state.feedSeq = Math.max(state.feedSeq || 0, row.seq);
+      if (row.kind === "change") {
+        if (after === 0) {
+          const stamp = Date.parse(row.ts);
+          state.changeTimes.push(Number.isNaN(stamp) ? Date.now() : stamp);
+        }
+        addFeedRow(row.seq, row.ts, row.change);
+      } else addNoticeRow(row.seq, row.ts, row.text, row.tone, row.area);
     }
+    renderFeed();
     updateStats();
   } catch (error) {
-    console.error("event request failed", error);
+    console.error("feed request failed", error);
   }
+}
+
+let feedRefresh = null;
+function refreshFeedSoon() {
+  if (feedRefresh !== null) return;
+  feedRefresh = window.setTimeout(() => {
+    feedRefresh = null;
+    loadFeed(state.feedSeq || 0);
+  }, 400);
 }
 
 // ---------------------------------------------------------------------------
@@ -810,7 +822,7 @@ async function loadFeed() {
 
 function updateStats() {
   const summary = state.summary || {};
-  const dataLanguages = new Set(["css", "csv", "diff", "html", "json", "markdown", "toml", "vimdoc", "yaml", "xml"]);
+  const dataLanguages = new Set(["css", "csv", "diff", "html", "json", "markdown", "toml", "vimdoc", "yaml", "xml", "ini", "properties", "requirements", "bibtex", "rst"]);
   const missing = (summary.missing_grammars || []).filter((item) => typeof item === "object" && item.files > 0 && !dataLanguages.has(item.language));
   const banner = document.getElementById("missing-grammars");
   banner.hidden = missing.length === 0;
@@ -1100,12 +1112,12 @@ function addFeedRow(seq, timestamp, change) {
   renderFeed();
 }
 
-function addNoticeRow(seq, timestamp, text) {
+function addNoticeRow(seq, timestamp, text, tone = "info", area = "tests") {
   const key = `${seq}:notice:${text}`;
   if (state.feedKeys.has(key)) return;
   const stamp = Date.parse(timestamp);
   state.feedKeys.add(key);
-  state.feed.push({ seq, stamp: Number.isNaN(stamp) ? Date.now() : stamp, notice: text });
+  state.feed.push({ seq, stamp: Number.isNaN(stamp) ? Date.now() : stamp, notice: text, tone, area });
   state.feed.sort((a, b) => b.seq - a.seq);
   if (state.feed.length > MAX_FEED) state.feed.splice(MAX_FEED);
   renderFeed();
@@ -1113,11 +1125,14 @@ function addNoticeRow(seq, timestamp, text) {
 
 function renderFeed() {
   feedBody.replaceChildren();
+  if (state.feed.length === 0) {
+    feedBody.append(element("div", "feed-empty", "Nothing has happened yet. Edits by you or your agents, test runs and checks appear here."));
+  }
   for (const row of state.feed) {
     if (row.notice) {
-      const notice = element("div", "feed-row notice");
+      const notice = element("div", `feed-row notice tone-${row.tone || "info"}`);
       notice.append(element("span", "time", `${formatTime(row.stamp)} · `));
-      notice.append(element("span", "what", "tests"));
+      notice.append(element("span", "what", row.area || "tests"));
       notice.append(document.createTextNode(` · ${row.notice}`));
       feedBody.append(notice);
       continue;
@@ -1352,14 +1367,16 @@ function renderTests() {
   let text = `${fmt(state.problems.length)} problems (${fmt(failing)} failing tests)`;
   let lastText = "No tests run yet";
   let className = "testpill";
-  className += failing ? " fail" : " pass";
+  className += failing ? " fail" : state.problems.length ? " warn" : " pass";
   if (last) {
     const totals = last.totals || {};
     const failed = (totals.failed || 0) + (totals.errors || 0);
     const age = last.finished_at ? ` · ${duration(Date.now() - Date.parse(last.finished_at))} ago` : "";
     lastText = last.cancelled
-      ? `Last run: cancelled after ${fmt(totals.tests || 0)} tests${age}`
-      : `Last run: ${fmt(totals.tests || 0)} tests, ${fmt(failed)} failed${age}`;
+      ? `Last run: cancelled after ${fmt(totals.tests || 0)} tests, ${fmt(failed)} failed${age}`
+      : last.stopped === "time_limit"
+        ? `Last run: stopped after ${fmt(totals.tests || 0)} tests, ${fmt(failed)} failed${age}`
+        : `Last run: ${fmt(totals.tests || 0)} tests, ${fmt(failed)} failed${age}`;
   }
   const summary = document.getElementById("run-summary");
   if (state.tests.running) summary.hidden = true;
@@ -1367,8 +1384,20 @@ function renderTests() {
     const totals = last.totals || {};
     const failed = (totals.failed || 0) + (totals.errors || 0);
     const title = ({manual: "Full suite", full: "Full suite", map: "Test map", failed: "Failed tests", affected: "Affected tests", auto: "Affected tests"})[last.trigger] || "Test run";
-    summary.className = `run-summary ${last.cancelled ? "cancelled" : last.error ? "error" : failed ? "failed" : "passed"}`;
-    setText("run-summary-text", last.cancelled ? `Cancelled after ${fmt(totals.tests || 0)} tests` : last.error ? `Could not run: ${String(last.error).split("\n")[0]}` : failed ? `${title}: ${fmt(failed)} failed of ${fmt(totals.tests || 0)} — see Problems` : `${title} passed — ${fmt(totals.tests || 0)} tests · 0 failed · ${duration(last.duration_ms)}`);
+    const ran = totals.tests || 0;
+    const stopped = last.stopped === "time_limit";
+    const neverRan = Boolean(last.error) && !ran && !last.cancelled && !stopped;
+    summary.className = `run-summary ${last.cancelled || stopped ? "cancelled" : neverRan ? "error" : failed ? "failed" : last.error ? "error" : "passed"}`;
+    const limitText = last.limit_s ? (last.limit_s >= 60 ? `${Math.round(last.limit_s / 60)} min` : `${Math.round(last.limit_s)} s`) : duration(last.duration_ms);
+    let text;
+    if (last.cancelled) text = `Cancelled after ${fmt(ran)} tests · ${fmt(failed)} failed`;
+    else if (stopped) text = `Stopped after ${limitText} (time limit) — ${fmt(ran)} tests ran, ${fmt(failed)} failed`;
+    else if (neverRan) text = `Could not run: ${String(last.error).split("\n")[0]}`;
+    else if (failed) text = `${title}: ${fmt(failed)} failed of ${fmt(ran)} — see Problems`;
+    else if (last.error) text = `${title}: ${fmt(ran)} tests passed, but: ${String(last.error).split("\n")[0]}`;
+    else text = `${title} passed — ${fmt(ran)} tests · 0 failed · ${duration(last.duration_ms)}`;
+    setText("run-summary-text", text);
+    document.getElementById("run-summary-again").hidden = !stopped;
     summary.hidden = false;
   }
   const progress = state.tests.progress || {};
@@ -1542,6 +1571,9 @@ function applyStatus(status) {
   state.tests.adapter = status.adapter || null;
   state.tests.autoRun = Boolean(status.auto_run);
   state.tests.lastRun = status.last_run || null;
+  state.tests.manualLimit = status.manual_limit_s || null;
+  const limitSelect = document.getElementById("run-limit");
+  if (limitSelect && document.activeElement !== limitSelect) limitSelect.value = state.tests.manualLimit ? String(Math.round(state.tests.manualLimit)) : "";
   state.tests.lastFull = status.last_full_run || null;
   state.tests.knownTests = Number(status.known_tests) || 0;
   state.tests.recentChanges = Boolean(status.recent_changes);
@@ -1623,6 +1655,19 @@ async function startRun(trigger) {
   }
 }
 
+async function setRunLimit(value) {
+  try {
+    const response = await fetch("api/tests/config", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ manual_limit_s: value ? Number(value) : null }),
+    });
+    if (response.ok) applyStatus(await response.json());
+  } catch (error) {
+    console.error("test config request failed", error);
+  }
+}
+
 async function toggleAuto() {
   const next = !state.tests.autoRun;
   try {
@@ -1661,7 +1706,10 @@ function memberForChange(change) {
   return change.id;
 }
 
+const FEED_EVENTS = new Set(["test.run.finished", "checks.finished", "checks.baseline", "diagnosis.finished", "runtime.error", "culprit.isolated"]);
+
 function handleEvent(event) {
+  if (FEED_EVENTS.has(event.type)) refreshFeedSoon();
   if (event.type === "culprit.isolated") {
     loadProblems();
     return;
@@ -2030,6 +2078,13 @@ document.getElementById("test-cancel").addEventListener("click", async () => {
   } finally { button.disabled = false; }
 });
 
+document.getElementById("run-limit").addEventListener("change", (event) => { setRunLimit(event.target.value); });
+document.getElementById("run-limit").addEventListener("click", (event) => { event.stopPropagation(); });
+document.getElementById("run-summary-again").addEventListener("click", async () => {
+  await setRunLimit("");
+  startRun(state.tests.lastRun?.trigger === "map" ? "map" : "full");
+});
+
 testAuto.addEventListener("click", () => {
   toggleAuto();
 });
@@ -2102,7 +2157,18 @@ async function loadTestList() {
   const list = document.getElementById("tests-list");
   list.replaceChildren();
   for (const item of items) {
-    const row = element("button", "failure-row", `${item.status === "passed" ? "●" : item.status === "skipped" ? "○" : "●"} ${item.test_id} · ${item.duration_s == null ? "duration unavailable" : `${item.duration_s.toFixed(2)} s`} · ${item.finished_at}`);
+    const row = element("button", "failure-row test-row");
+    const id = String(item.test_id);
+    const split = id.lastIndexOf("::");
+    const file = split >= 0 ? id.slice(0, split) : "";
+    const name = split >= 0 ? id.slice(split + 2) : id;
+    const finished = Date.parse(item.finished_at);
+    const ago = Number.isNaN(finished) ? "" : `${duration(Math.max(0, Date.now() - finished))} ago`;
+    const icon = element("span", "test-icon", item.status === "passed" ? "●" : item.status === "skipped" ? "○" : "✕");
+    const main = element("span", "test-main");
+    main.append(element("b", "test-name", name), element("small", "test-file", file));
+    const meta = element("span", "test-meta", [item.duration_s == null ? "" : `${item.duration_s.toFixed(2)} s`, ago].filter(Boolean).join(" · "));
+    row.append(icon, main, meta);
     row.type = "button";
     row.classList.add(`test-status-${item.status}`);
     row.title = item.test_id;

@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 from encomm_synapse import proc
 from encomm_synapse.analysis import current_test_state, suspects
 from encomm_synapse.paths import db_path
-from encomm_synapse.runner.adapters import Adapter, TestConfig
+from encomm_synapse.runner.adapters import Adapter, TestConfig, format_limit, run_limit
 from encomm_synapse.runner.formats import parse_go_json, parse_libtest, parse_trx
 from encomm_synapse.runner.junit import CaseResult, parse_junit
 from encomm_synapse.runner.progress import RunProgress
@@ -78,6 +78,8 @@ def run_adapters(
     errors: dict[str, str] = {}
     exit_codes: list[int] = []
     traced = False
+    stopped = False
+    limit = run_limit(config, trigger)
     shadow: Path | None = None
     known_tests = current_test_state(state).known_tests
     runner._append(
@@ -100,9 +102,13 @@ def run_adapters(
 
     with log.open("wb") as log_file:
         for adapter in adapters:
+            timed_out = False
             if runner._cancelled.is_set():
                 errors[adapter.name] = "cancelled"
                 break
+            if stopped:
+                errors[adapter.name] = "not started: the time limit was reached"
+                continue
             if not adapter.available:
                 errors[adapter.name] = f"{adapter.missing_tool or adapter.name} not found"
                 continue
@@ -213,16 +219,21 @@ def run_adapters(
                         )
                         runner.track_process(process)
                         try:
-                            output, _ = process.communicate(timeout=config.timeout_s)
+                            output, _ = process.communicate(timeout=limit)
                         except subprocess.TimeoutExpired:
                             _kill_tree(process)
                             output, _ = process.communicate()
-                            errors[adapter.name] = f"test run timed out after {config.timeout_s:g}s"
+                            assert limit is not None
+                            errors[adapter.name] = (
+                                f"stopped after {format_limit(limit)} (time limit)"
+                            )
                             log_file.write(f"\n[{adapter.name} step {step_index + 1}]\n".encode())
                             log_file.write(output)
-                            log_file.write(b"\n[test run timed out]\n")
+                            log_file.write(b"\n[stopped: time limit]\n")
                             log_file.flush()
                             failed_step = True
+                            timed_out = step_index == len(steps) - 1
+                            stopped = True
                             break
                         finally:
                             runner.clear_process(process)
@@ -244,10 +255,18 @@ def run_adapters(
                         failed_step = True
                         break
                 completed = progress.finish() if progress is not None else []
-                if failed_step and not runner._cancelled.is_set():
+                if failed_step and not runner._cancelled.is_set() and not timed_out:
                     continue
                 if runner._cancelled.is_set():
                     cases = completed
+                elif timed_out:
+                    try:
+                        cases = _collect(
+                            adapter, junit, trx_path, working, output.decode("utf-8", "replace")
+                        )
+                    except (OSError, ET.ParseError, ValueError):
+                        cases = []
+                    cases = cases or completed
                 else:
                     try:
                         cases = _collect(
@@ -256,7 +275,12 @@ def run_adapters(
                     except (OSError, ET.ParseError, ValueError) as exc:
                         errors[adapter.name] = str(exc)
                         continue
-                if not runner._cancelled.is_set() and process.returncode != 0 and not cases:
+                if (
+                    not runner._cancelled.is_set()
+                    and not timed_out
+                    and process.returncode != 0
+                    and not cases
+                ):
                     tail = output.decode("utf-8", "replace")[-2000:]
                     errors[adapter.name] = f"{adapter.name} failed without test results: {tail}"
                     continue
@@ -305,6 +329,8 @@ def run_adapters(
             "totals": totals,
             "error": error,
             "cancelled": runner._cancelled.is_set(),
+            "stopped": "time_limit" if stopped else None,
+            "limit_s": limit,
             "selection": selection,
         },
     )

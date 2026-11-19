@@ -35,7 +35,7 @@ function renderAiChoices() {
     }
     for (const [name, models] of groups) {
       const group = document.createElement("optgroup"); group.label = name;
-      for (const model of models) group.append(new Option(`${aiData.favorites.includes(model.id) ? "★ " : ""}${model.model} · ${model.id}`, model.id));
+      for (const model of models) group.append(new Option(`${aiData.favorites.includes(model.id) ? "★ " : ""}${model.id.endsWith(` · ${model.model}`) ? model.model : `${model.model} · ${model.id}`}`, model.id));
       select.append(group);
     }
     select.value = selected;

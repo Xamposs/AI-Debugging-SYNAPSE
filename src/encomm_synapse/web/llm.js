@@ -256,7 +256,10 @@ function llmRender() {
     }
     for (const [label, names] of groups) {
       const group = document.createElement("optgroup"); group.label = label;
-      for (const name of names) group.append(new Option(name, name));
+      for (const name of names) {
+        const model = llmConfig.providers[name] && llmConfig.providers[name].model;
+        group.append(new Option(model && name.endsWith(` · ${model}`) ? model : name, name));
+      }
       select.append(group);
     }
     select.value = llmConfig.roles[role] || "";
@@ -301,8 +304,58 @@ for (const name of subscriptionNames) {
     instructions.hidden = false; copy.hidden = !command;
   });
   copy.addEventListener("click", () => navigator.clipboard.writeText(commands[preset]));
-  row.append(title, status, connect, cancel, nodeLink, remove, instructions, copy); llmField("accounts").append(row);
-  accountRows.set(preset, {status, connect, cancel, nodeLink});
+  const refresh = document.createElement("button"); refresh.type = "button"; refresh.className = "btn"; refresh.textContent = "Refresh models"; refresh.hidden = true;
+  const updates = document.createElement("button"); updates.type = "button"; updates.className = "btn"; updates.textContent = "Check for updates"; updates.hidden = true;
+  const updateNote = document.createElement("span"); updateNote.className = "account-update"; updateNote.hidden = true;
+  const updateNow = document.createElement("button"); updateNow.type = "button"; updateNow.className = "btn primary"; updateNow.hidden = true;
+  let pendingUpdate = null;
+  const showVersion = (info) => {
+    pendingUpdate = null; updateNow.hidden = true; updateNote.hidden = false;
+    if (!info) { updateNote.textContent = "Version unknown"; return; }
+    if (!info.update_available) { updateNote.textContent = info.installed ? `CLI ${info.installed} · up to date` : "Version unknown"; return; }
+    const tool = {codex: "Codex CLI", claude: "Claude Code", gemini: "Gemini CLI", qwen: "Qwen Code"}[preset] || preset;
+    updateNote.textContent = info.managed
+      ? `Update available (${info.installed} → ${info.latest}). Newer models need the newer version.`
+      : `Update available (${info.installed} → ${info.latest}). Newer models need the newer version. ${info.hint}`;
+    if (info.command) { pendingUpdate = info; updateNow.textContent = `Install ${tool} ${info.latest}`; updateNow.hidden = false; }
+  };
+  refresh.addEventListener("click", async () => {
+    refresh.disabled = true; status.textContent = "Loading models…";
+    try {
+      const result = await llmRequest(`api/llm/cli/${preset}/refresh`, {method: "POST"});
+      status.textContent = `Connected ✓ · ${result.models.length} models`;
+      showVersion(result.version);
+      llmConfig = await llmRequest("api/llm"); llmRender();
+    } catch (error) { status.textContent = error.message; }
+    refresh.disabled = false;
+  });
+  updates.addEventListener("click", async () => {
+    updates.disabled = true; updateNote.hidden = false; updateNote.textContent = "Checking…";
+    try { showVersion(await llmRequest(`api/llm/cli/${preset}/version`, {method: "POST"})); }
+    catch (error) { updateNote.textContent = error.message; }
+    updates.disabled = false;
+  });
+  updateNow.addEventListener("click", async () => {
+    const info = pendingUpdate; if (!info) return;
+    if (!window.confirm(`SYNAPSE will run: ${info.command} — Continue?`)) return;
+    updateNow.disabled = true;
+    try {
+      let progress = await llmRequest(`api/llm/cli/${preset}/install`, postJson(JSON.stringify({confirmed_command: info.command, user_prefix: true})));
+      if (!progress.started) { updateNote.textContent = progress.message || "Could not start the update"; return; }
+      while (progress.running) {
+        updateNote.textContent = `Installing ${info.latest}… ${progress.output_lines || 0} progress lines`;
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+        progress = await llmRequest(`api/llm/cli/${preset}/install`);
+      }
+      if (progress.phase !== "installed") { updateNote.textContent = `Update ${progress.phase || "failed"}`; return; }
+      updateNow.hidden = true; updateNote.textContent = "Installed. Loading the new models…";
+      await refreshAccounts();
+      if (!refresh.hidden) refresh.click();
+    } catch (error) { updateNote.textContent = error.message; }
+    finally { updateNow.disabled = false; }
+  });
+  row.append(title, status, connect, refresh, updates, cancel, nodeLink, remove, instructions, copy, updateNote, updateNow); llmField("accounts").append(row);
+  accountRows.set(preset, {status, connect, cancel, nodeLink, refresh, updates});
 }
 async function installAccount(preset) {
   const row = accountRows.get(preset);
@@ -337,6 +390,16 @@ async function refreshAccounts() {
       row.status.textContent = !result.installed ? "Not installed" : result.connected === true ? `Connected ✓${result.identity ? ` ${result.identity}` : ""}` : result.connected === false ? "Not signed in" : "Sign-in status unavailable";
       row.connect.textContent = !result.installed ? "Install and connect" : result.connected === true ? "Reconnect" : "Connect";
       row.connect.disabled = false;
+      row.refresh.hidden = result.connected !== true;
+      row.updates.hidden = !result.installed;
+      if (preset === "gemini" && result.unsupported) {
+        row.status.textContent = "Google no longer allows this CLI for personal Google accounts.";
+        if (!row.apiKey) {
+          row.apiKey = document.createElement("button"); row.apiKey.type = "button"; row.apiKey.className = "btn"; row.apiKey.textContent = "Use a Gemini API key";
+          row.apiKey.addEventListener("click", () => { document.getElementById("llm-api-options").open = true; chooseProvider("Google Gemini"); });
+          row.status.after(row.apiKey);
+        }
+      }
     } catch (error) { row.status.textContent = "Could not check account"; }
   }));
   if (llmConfig) {

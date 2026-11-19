@@ -436,6 +436,45 @@ def create_hub_app(
         except (OSError, ValueError, TypeError) as exc:
             raise HTTPException(status_code=502, detail="model discovery failed") from exc
 
+    @app.post("/api/llm/cli/{preset}/refresh")
+    def cli_refresh(preset: str) -> dict[str, Any]:
+        from encomm_synapse.llm.cli import INSTALL
+        from encomm_synapse.llm.cli import models as list_cli_models
+
+        if preset not in INSTALL or not is_account_preset(preset):
+            raise HTTPException(status_code=404, detail="unknown CLI")
+        names = list_cli_models(preset)
+        added = sync_account(preset, config_dir)
+        # The models a CLI lists depend on its version, so Refresh also says whether a
+        # newer version (with newer models) exists. This is the user's own action.
+        return {"models": names, "changed": added, "version": version_info(preset)}
+
+    def version_info(preset: str) -> dict[str, Any]:
+        from encomm_synapse.llm import install
+        from encomm_synapse.llm.cli import installed_version, newer
+
+        current = installed_version(preset)
+        latest = install.latest_version(preset)
+        is_managed = install.managed(preset, config_dir)
+        return {
+            "installed": current,
+            "latest": latest,
+            "update_available": newer(latest, current),
+            "managed": is_managed,
+            # Always the SYNAPSE prefix: for a copy installed elsewhere SYNAPSE installs
+            # its own current copy (which it then prefers) instead of touching the other.
+            "command": install.command(preset, config_dir, user_prefix=True),
+            "hint": None if is_managed else install.UPDATE_HINTS[preset],
+        }
+
+    @app.post("/api/llm/cli/{preset}/version")
+    def cli_version(preset: str) -> dict[str, Any]:
+        from encomm_synapse.llm import install
+
+        if preset not in install.PACKAGES:
+            raise HTTPException(status_code=404, detail="unknown CLI")
+        return version_info(preset)
+
     @app.post("/api/llm/cli/{preset}/login")
     def cli_login(preset: str) -> dict[str, Any]:
         from encomm_synapse.llm.cli import INSTALL, login

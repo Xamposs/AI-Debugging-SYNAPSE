@@ -65,23 +65,22 @@ def models(preset: str) -> list[str]:
     """Use a local CLI catalog when available, otherwise curated defaults."""
     command = executable(preset)
     if preset == "codex" and command:
-        try:
-            result = proc.run(
-                command + ["debug", "models", "--bundled"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                env=_environment(),
-                timeout=10,
-            )
-            data = json.loads(result.stdout)
-            entries = data.get("models", []) if isinstance(data, dict) else data
-            names = [
-                item["slug"] for item in entries if isinstance(item, dict) and item.get("slug")
-            ]
-            if result.returncode == 0 and names and all(isinstance(name, str) for name in names):
-                return names
-        except (OSError, ValueError, TypeError, subprocess.TimeoutExpired):
-            pass
+        # The live catalog first (what the account can use today), the catalog bundled in
+        # the installed CLI only as a fallback: an old CLI bundles an old list.
+        for arguments in (["debug", "models"], ["debug", "models", "--bundled"]):
+            try:
+                result = proc.run(
+                    command + arguments,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    env=_environment(),
+                    timeout=20,
+                )
+                names = codex_catalog(json.loads(result.stdout))
+                if result.returncode == 0 and names:
+                    return names
+            except (OSError, ValueError, TypeError, subprocess.TimeoutExpired):
+                continue
     if preset == "gemini" and command:
         try:
             result = proc.run(
@@ -102,6 +101,31 @@ def models(preset: str) -> list[str]:
         except (OSError, ValueError, TypeError, subprocess.TimeoutExpired):
             pass
     return list(MODELS[preset])
+
+
+def codex_catalog(data: object) -> list[str]:
+    """Model ids Codex itself offers in its picker, in Codex's own order.
+
+    The catalog also carries internal entries (``visibility`` "hide"/"none") that Codex
+    never shows; they are left out. Codex asks its server for the models *this CLI
+    version* supports, so an old CLI lists old models: the fix is a newer CLI.
+    """
+    entries = data.get("models", []) if isinstance(data, dict) else data
+    if not isinstance(entries, list):
+        return []
+    ranked: list[tuple[int, int, str]] = []
+    for index, item in enumerate(entries):
+        if not isinstance(item, dict):
+            continue
+        slug = item.get("slug")
+        if not isinstance(slug, str) or not slug:
+            continue
+        if item.get("visibility", "list") != "list":
+            continue
+        priority = item.get("priority")
+        rank = priority if isinstance(priority, int) and not isinstance(priority, bool) else 10**6
+        ranked.append((rank, index, slug))
+    return list(dict.fromkeys(slug for _, _, slug in sorted(ranked)))
 
 
 def executable(preset: str) -> list[str] | None:
@@ -279,11 +303,37 @@ def login(preset: str, state: Path) -> dict[str, Any]:
     return dict(record)
 
 
+UNSUPPORTED_ACCOUNT = b"no longer supported"
+GEMINI_UNSUPPORTED = (
+    "Google no longer allows this CLI for personal Google accounts. Use a Gemini API key instead."
+)
+
+
+def _unsupported_marker(preset: str) -> Path:
+    from encomm_synapse.paths import default_config_dir
+
+    return default_config_dir() / f"{preset}-account-unsupported"
+
+
+def _mark_unsupported(preset: str, value: bool) -> None:
+    """Remember (as a flag file, without any CLI output) that the account was refused."""
+    marker = _unsupported_marker(preset)
+    try:
+        if value:
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text("1\n", encoding="utf-8")
+        else:
+            marker.unlink(missing_ok=True)
+    except OSError:
+        return
+
+
 def login_status(preset: str) -> dict[str, Any]:
     """Return safe progress fields from a login started by SYNAPSE."""
     with _login_lock:
         progress = dict(_logins.get(preset, {}))
-    return {**progress, **status(preset)}
+    unsupported = preset == "gemini" and _unsupported_marker(preset).is_file()
+    return {**progress, **status(preset), "unsupported": unsupported}
 
 
 def _answer(raw: str, preset: str) -> str:
@@ -440,7 +490,51 @@ def complete(provider: Provider, prompt: str, state: Path, timeout: float) -> st
                 with (state / "cli.log").open("a", encoding="utf-8", newline="\n") as log:
                     log.write(f"{preset}: stderr omitted to protect credentials\n")
             if process.returncode:
+                if preset == "gemini" and UNSUPPORTED_ACCOUNT in errors.lower():
+                    _mark_unsupported(preset, True)
+                    raise CliError(GEMINI_UNSUPPORTED)
                 raise CliError(f"CLI failed with exit code {process.returncode}.")
+            if preset == "gemini":
+                _mark_unsupported(preset, False)
             return _answer(output.decode("utf-8", errors="replace"), preset)
         finally:
             jobs.unregister(process)
+
+
+_VERSION = re.compile(r"(\d+\.\d+\.\d+)")
+
+
+def installed_version(preset: str) -> str | None:
+    """Return the version the installed official CLI reports, if it reports one."""
+    command = executable(preset)
+    if not command:
+        return None
+    try:
+        result = proc.run(
+            command + ["--version"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=_environment(),
+            timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    text = (
+        result.stdout.decode("utf-8", errors="replace")
+        if isinstance(result.stdout, bytes)
+        else str(result.stdout)
+    )
+    found = _VERSION.search(text)
+    return found.group(1) if found else None
+
+
+def newer(latest: str | None, installed: str | None) -> bool:
+    """Compare dotted versions numerically."""
+    if not latest or not installed:
+        return False
+    try:
+        return tuple(int(part) for part in latest.split(".")) > tuple(
+            int(part) for part in installed.split(".")
+        )
+    except ValueError:
+        return False

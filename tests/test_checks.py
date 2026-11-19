@@ -553,3 +553,44 @@ def test_baseline_upgrade_reset_and_reappearance(
     monkeypatch.setenv("P5_TOOL_EXIT", "1")
     runner.run(root, state)
     assert len(problems(state, root)) == 1
+
+
+def test_legacy_baseline_without_findings_is_taken_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Owner's real state: an old baseline points at an early run, the errors later
+    disappeared once (a broken checker run) and came back, so they looked new."""
+    from encomm_synapse.paths import db_path
+    from encomm_synapse.store import Store
+
+    root, state = tmp_path / "repo", tmp_path / "state"
+    root.mkdir()
+    (root / "ruff.toml").write_text("", encoding="utf-8")
+    (root / "src.py").write_text("def function():\n    return 1\n", encoding="utf-8")
+    Indexer(root, state).index()
+    monkeypatch.setattr(adapters, "resolve_tool", lambda tool: [sys.executable, str(FAKE), tool])
+    monkeypatch.setenv("P5_TOOL_LOG", str(tmp_path / "log"))
+    monkeypatch.setenv("P5_TOOL_EXIT", "1")
+    with monkeypatch.context() as legacy:
+        legacy.setattr(runner, "_baselines", lambda *_args, **_kwargs: {})
+        monkeypatch.setenv("P5_TOOL_OUTPUT", SAMPLES["ruff"])
+        first = runner.run(root, state)
+        monkeypatch.setenv("P5_TOOL_OUTPUT", "[]")
+        monkeypatch.setenv("P5_TOOL_EXIT", "0")
+        runner.run(root, state)
+        monkeypatch.setenv("P5_TOOL_OUTPUT", SAMPLES["ruff"])
+        monkeypatch.setenv("P5_TOOL_EXIT", "1")
+        runner.run(root, state)
+    with Store(db_path(state)) as store:
+        store.append_event("checks.baseline", {"checkers": {"ruff": first["seq"]}})
+    rows = runner.current(state)
+    assert rows and all(row["baseline"] for row in rows)
+    assert problems(state, root) == []
+    with Store(db_path(state)) as store:
+        latest = [e for e in store.events_since(0) if e.type == "checks.baseline"][-1]
+    assert latest.payload["findings"]["ruff"]
+    extra = json.loads(SAMPLES["ruff"])
+    extra.append({**extra[0], "message": "new error"})
+    monkeypatch.setenv("P5_TOOL_OUTPUT", json.dumps(extra))
+    runner.run(root, state)
+    assert len(problems(state, root)) == 1

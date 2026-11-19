@@ -32,7 +32,9 @@ from encomm_synapse.runner.adapters import (
     TestConfig,
     detect_adapter,
     detect_adapters,
+    format_limit,
     load_config,
+    run_limit,
 )
 from encomm_synapse.runner.frames import Frame, extract_frames
 from encomm_synapse.runner.junit import CaseResult, parse_junit
@@ -47,6 +49,7 @@ SELECTION_LIMIT = 20_000
 TRACING_VERSION = (3, 12)
 LOCK_NAME = "tests.lock"
 LOCK_STALE_MARGIN_S = 60.0
+LOCK_HEARTBEAT_S = 30.0
 RUN_BUSY = "a test run is already active for this project"
 
 DrivePattern = re.compile(r"^[A-Za-z]:/")
@@ -131,6 +134,11 @@ class RunLock:
                 with contextlib.suppress(OSError):
                     self.path.unlink()
                 raise
+
+    def touch(self) -> None:
+        """Refresh the lock's age so a long run without a time limit is never seen as stale."""
+        with contextlib.suppress(OSError):
+            os.utime(self.path, None)
 
     def release(self) -> None:
         """Remove our lock, but not a newer lock that replaced an expired one."""
@@ -595,6 +603,13 @@ class TestRunner:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         lock = RunLock(self.state_dir, identifier, config.timeout_s)
         lock.acquire()
+        beating = threading.Event()
+
+        def heartbeat() -> None:
+            while not beating.wait(LOCK_HEARTBEAT_S):
+                lock.touch()
+
+        threading.Thread(target=heartbeat, name="synapse-run-lock", daemon=True).start()
         try:
             with Store(db_path(self.state_dir)) as store:
                 previous = store.test_statuses()
@@ -672,6 +687,7 @@ class TestRunner:
             )
             return summary
         finally:
+            beating.set()
             lock.release()
 
     def _unchanged_since(self, seq: int, files: dict[str, str]) -> bool:
@@ -818,6 +834,7 @@ class TestRunner:
         error: str | None = None
         exit_code: int | None = None
         timed_out = False
+        limit = run_limit(config, trigger)
         if progress is not None:
             progress.start()
         try:
@@ -833,14 +850,15 @@ class TestRunner:
                 )
                 self.track_process(process)
                 try:
-                    exit_code = process.wait(timeout=config.timeout_s)
+                    exit_code = process.wait(timeout=limit)
                 except subprocess.TimeoutExpired:
                     _kill_tree(process)
                     process.wait()
                     timed_out = True
-                    error = f"test run timed out after {config.timeout_s:g}s"
+                    assert limit is not None
+                    error = f"stopped after {format_limit(limit)} (time limit)"
                     with log.open("ab") as tail:
-                        tail.write(b"\n[timeout]\n")
+                        tail.write(b"\n[stopped: time limit]\n")
                 finally:
                     self.clear_process(process)
         except OSError as exc:
@@ -858,7 +876,7 @@ class TestRunner:
             if not self._cancelled.is_set():
                 raise
             cases = []
-        if self._cancelled.is_set() and not cases:
+        if (self._cancelled.is_set() or timed_out) and not cases:
             cases = completed
         totals = _totals(cases)
         if error is None and not junit.is_file():
@@ -919,6 +937,8 @@ class TestRunner:
                 "totals": totals,
                 "error": error,
                 "cancelled": self._cancelled.is_set(),
+                "stopped": "time_limit" if timed_out else None,
+                "limit_s": limit,
                 "selection": selected,
             },
         )

@@ -273,7 +273,10 @@ def triage_failures(state: Path, root: Path | None = None) -> list[dict[str, Any
     finished = next(
         (event for event in reversed(events) if event.type == "test.run.finished"), None
     )
-    if finished is not None:
+    stopped_by_user = finished is not None and (
+        finished.payload.get("stopped") == "time_limit" or finished.payload.get("cancelled") is True
+    )
+    if finished is not None and not stopped_by_user:
         error = str(finished.payload.get("error") or "")
         if error and environment_failure(error, files, names, root):
             result.append(

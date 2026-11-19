@@ -177,3 +177,48 @@ def cancel(preset: str, config_dir: Path) -> dict[str, Any]:
     if process is not None:
         _kill_tree(process)
     return {"cancelled": True}
+
+
+def managed(preset: str, config_dir: Path) -> bool:
+    """True when SYNAPSE installed this CLI (it lives in the SYNAPSE npm prefix)."""
+    found = resolve_tool(preset, config_dir)
+    if not found:
+        return False
+    try:
+        return Path(found[0]).resolve().is_relative_to((config_dir / "npm").resolve())
+    except OSError:
+        return False
+
+
+def latest_version(preset: str) -> str | None:
+    """Ask npm for the newest published version of the official package (user action)."""
+    executable = npm_executable()
+    if executable is None:
+        return None
+    try:
+        result = proc.run(
+            [*executable, "view", PACKAGES[preset], "version"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env={**os.environ, "PATH": independent_node_path()},
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    text = (
+        result.stdout.decode("utf-8", errors="replace")
+        if isinstance(result.stdout, bytes)
+        else str(result.stdout)
+    ).strip()
+    return text.splitlines()[-1].strip() if result.returncode == 0 and text else None
+
+
+UPDATE_HINTS = {
+    "codex": (
+        "This Codex CLI was installed outside SYNAPSE (for example by the Codex app). "
+        "SYNAPSE can install its own current copy; your sign-in stays the same."
+    ),
+    "claude": "Run: claude update",
+    "gemini": "Run: npm install -g @google/gemini-cli",
+    "qwen": "Run: npm install -g @qwen-code/qwen-code",
+}

@@ -153,7 +153,7 @@ def test_selection_is_not_silently_ignored_by_custom_runner(tmp_path: Path) -> N
     assert list(state.glob("test-*.log")) == []
 
 
-def test_a_timeout_stops_the_run_and_reports_an_error(tmp_path: Path) -> None:
+def test_a_time_limit_stops_an_automatic_run_and_reports_it(tmp_path: Path) -> None:
     root = tmp_path / "repo"
     root.mkdir()
     state = tmp_path / "state"
@@ -166,12 +166,12 @@ def test_a_timeout_stops_the_run_and_reports_an_error(tmp_path: Path) -> None:
     )
 
     started = time.monotonic()
-    summary = TestRunner(root, state).run()
+    summary = TestRunner(root, state).run(trigger="auto")
 
     assert time.monotonic() - started < 15
     assert summary.exit_code is None
     assert summary.totals == {"tests": 0, "passed": 0, "failed": 0, "errors": 0, "skipped": 0}
-    assert summary.error == "test run timed out after 0.3s"
+    assert summary.error == "stopped after 0.3 s (time limit)"
 
 
 def test_only_the_newest_five_runs_are_kept(tmp_path: Path) -> None:

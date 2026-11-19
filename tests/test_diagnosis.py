@@ -1431,3 +1431,24 @@ def test_canonical_diff_preserves_crlf_and_missing_final_newline(tmp_path: Path)
         ).returncode
         == 0
     )
+
+
+def test_root_cause_in_a_test_says_so_and_drops_the_reproduction(
+    fake_server: FakeServer, failing_project: tuple[Path, Path]
+) -> None:
+    root, state = failing_project
+    cfg = LlmConfig(
+        providers={"a": provider(fake_server, "a")},
+        roles=Roles(a="a"),
+        max_rounds=0,
+        timeout_s=10,
+    )
+    blamed = "tests/test_calc.py::test_total_rejects_negative_values"
+    repro = {"path": "tests/test_repro.py", "content": "def test_x():\n    assert False\n"}
+    fake_server.answers["a"] = [answer(blamed, repro_test=repro)] * 3
+    result = diagnose(root, state, cfg)
+    assert result["root_cause_node"] == blamed
+    assert result["root_cause_in_test"] is True
+    assert result["repro_test"] is None
+    web = Path(diagnose.__code__.co_filename).parents[1] / "web" / "diagnosis.js"
+    assert "SYNAPSE never changes tests" in web.read_text("utf-8")

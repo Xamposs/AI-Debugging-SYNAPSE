@@ -11,6 +11,10 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_TIMEOUT_S = 1200.0
+"""Limit for runs SYNAPSE starts on its own (auto-run, agent checks, verification)."""
+USER_TRIGGERS = frozenset({"manual", "full", "map", "affected", "failed"})
+"""Runs the user starts from the UI or CLI; they have no time limit unless one is set."""
+LIMIT_CHOICES_S = (None, 600.0, 1800.0, 3600.0, 7200.0)
 CONFIG_NAME = "tests.json"
 PYTEST_MARKERS = ("pyproject.toml", "pytest.ini", "setup.cfg", "tox.ini", "conftest.py")
 PYTEST_DIRS = ("tests", "test")
@@ -26,6 +30,20 @@ class TestConfig:
     auto_run: bool | None = None
     timeout_s: float = DEFAULT_TIMEOUT_S
     rerun_failed: int = 1
+    manual_limit_s: float | None = None
+
+
+def run_limit(config: TestConfig, trigger: str) -> float | None:
+    """Return the time limit for a run: none for user runs unless the user set one."""
+    return config.manual_limit_s if trigger in USER_TRIGGERS else config.timeout_s
+
+
+def format_limit(seconds: float) -> str:
+    """Describe a time limit in words for banners and logs."""
+    minutes = seconds / 60
+    if minutes >= 1 and abs(minutes - round(minutes)) < 1e-9:
+        return f"{int(round(minutes))} min"
+    return f"{seconds:g} s"
 
 
 @dataclass(frozen=True)
@@ -108,6 +126,12 @@ def independent_node_path() -> str:
 def resolve_tool(name: str, config_dir: Path | None = None) -> list[str] | None:
     """Locate a tool, including official CLIs installed in the user prefix."""
     controlled = {"node", "npm", "codex", "claude", "gemini", "qwen"}
+    if name in {"codex", "claude", "gemini", "qwen"}:
+        # A copy SYNAPSE installed on request is kept current by SYNAPSE: it wins over an
+        # older copy another program put on PATH (for example a desktop app's bundled CLI).
+        own = _prefix_tool(name, config_dir)
+        if own is not None:
+            return own
     if name in controlled:
         found = shutil.which(name, path=independent_node_path())
         if found is not None and not outside_hermes(found):
@@ -118,6 +142,11 @@ def resolve_tool(name: str, config_dir: Path | None = None) -> list[str] | None:
         return [found]
     if name not in controlled:
         return None
+    return _prefix_tool(name, config_dir)
+
+
+def _prefix_tool(name: str, config_dir: Path | None) -> list[str] | None:
+    """A tool in the SYNAPSE npm prefix (where SYNAPSE installs official CLIs)."""
     from encomm_synapse.paths import default_config_dir
 
     prefix = (config_dir or default_config_dir()) / "npm"
@@ -159,8 +188,18 @@ def load_config(state_dir: Path) -> TestConfig:
     rerun_failed = (
         rerun if isinstance(rerun, int) and not isinstance(rerun, bool) and rerun >= 0 else 1
     )
+    manual = raw.get("manual_limit_s")
+    manual_limit_s = (
+        float(manual)
+        if isinstance(manual, (int, float)) and not isinstance(manual, bool) and manual > 0
+        else None
+    )
     return TestConfig(
-        command=command, auto_run=auto_run, timeout_s=timeout_s, rerun_failed=rerun_failed
+        command=command,
+        auto_run=auto_run,
+        timeout_s=timeout_s,
+        rerun_failed=rerun_failed,
+        manual_limit_s=manual_limit_s,
     )
 
 
@@ -179,6 +218,7 @@ def save_config(state_dir: Path, config: TestConfig) -> None:
         "auto_run": config.auto_run,
         "timeout_s": config.timeout_s,
         "rerun_failed": config.rerun_failed,
+        "manual_limit_s": config.manual_limit_s,
     }
     config_path(state_dir).write_text(json.dumps(payload, indent=2) + "\n", "utf-8")
 
